@@ -2,8 +2,8 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.5.10
- // @description  Leitstellen-Werkzeuge und Soll-Ist-Ausführungsplan mit getrennten Fortschrittsphasen
+ // @version      0.5.21
+ // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
  // @match        https://leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.5.10';
+    const VERSION = '0.5.21';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -35,7 +35,8 @@
         {
             id: 'centers', title: 'Leitstellen',
             tabs: [
-                ['centers', 'Auswahl & Einstellungen'],
+                ['centers', 'Auswahl'],
+                ['quickSettings', 'Einstellungen'],
                 ['sharing', 'Freigaben']
             ]
         },
@@ -1078,6 +1079,14 @@
 
         let vehicleLoaded = false;
         let prepared = null;
+        const coreModuleControls = new Map();
+        let preparedScope = null;
+        let totalPlan = null;
+        let overallStopRequested = false;
+        let orchestrating = false;
+        let lastCoreResult = null;
+        let suppressCoreConfirm = false;
+        let suppressCompletion = false;
 
         let busy = false;
         let running = false;
@@ -1124,6 +1133,83 @@
                 logScheduled = true;
                 requestAnimationFrame(flushLog);
             }
+        }
+
+        const lastModuleResults = new Map();
+        let completionCleanup = null;
+        function showCompletion(title, done, errors, stopped = false) {
+            if (suppressCompletion) return;
+            completionCleanup?.();
+            const overlay = el('div');
+            overlay.id = 'aio-completion-notice';
+            overlay.setAttribute('role', 'dialog');
+            overlay.setAttribute('aria-modal', 'true');
+            overlay.setAttribute('aria-label', `${title} abgeschlossen`);
+            Object.assign(overlay.style, {
+                position: 'fixed', inset: '0', zIndex: '2147483647',
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                background: 'rgba(0, 0, 0, 0.72)', padding: '20px'
+            });
+            const card = el('div');
+            Object.assign(card.style, {
+                boxSizing: 'border-box', width: 'min(520px, 100%)',
+                padding: '28px 32px', borderRadius: '10px',
+                border: `2px solid ${errors || stopped ? '#ff8b8b' : '#83e7a0'}`,
+                background: errors || stopped ? '#7d252b' : '#205d39',
+                color: '#fff', textAlign: 'center',
+                boxShadow: '0 16px 48px rgba(0, 0, 0, 0.55)'
+            });
+            const heading = el('h2', '',
+                `${title} ${stopped ? 'angehalten' : errors
+                    ? 'mit Fehlern beendet' : 'abgeschlossen'}`);
+            Object.assign(heading.style, {
+                margin: '0 0 18px', fontSize: '24px', lineHeight: '1.3',
+                color: '#fff'
+            });
+            const result = el('p', '',
+                `${fmt(done)} erfolgreich · ${fmt(errors)} Fehler`);
+            Object.assign(result.style, {
+                margin: '0 0 24px', fontSize: '18px', color: '#fff'
+            });
+            const close = button('Schließen', 'default');
+            Object.assign(close.style, {
+                minWidth: '130px', padding: '8px 18px', fontSize: '15px'
+            });
+            const onKeyDown = event => {
+                if (event.key === 'Escape') dismiss();
+            };
+            const dismiss = () => {
+                document.removeEventListener('keydown', onKeyDown);
+                overlay.remove();
+                completionCleanup = null;
+            };
+            completionCleanup = dismiss;
+            close.onclick = dismiss;
+            overlay.onclick = event => {
+                if (event.target === overlay) dismiss();
+            };
+            card.append(heading, result, close);
+            overlay.append(card);
+            document.body.append(overlay);
+            document.addEventListener('keydown', onKeyDown);
+            close.focus();
+        }
+
+        function finishModule(title, done, errors, stopped = false) {
+            lastModuleResults.set(title, { done, errors, stopped });
+            log(`\n--- ${title}: Ergebnis ---`);
+            log(`Erfolgreich: ${fmt(done)}`);
+            log(`Fehler: ${fmt(errors)}`);
+            if (stopped) log('Ablauf angehalten.');
+            showCompletion(title, done, errors, stopped);
+        }
+
+        function moduleError(module, step, error, display) {
+            const detail = error?.message ?? String(error);
+            const message = `${module} · ${step}: ${detail}`;
+            log(`FEHLER ${message}`);
+            if (display) display.textContent = `Fehler ${message}`;
+            return message;
         }
 
         function clearLog() {
@@ -1238,7 +1324,7 @@
         const PHASES = [
             {
                 id: 'level',
-                title: 'Gebäudestufen',
+                title: 'Ausbaustufen',
                 unit: 'Wachen'
             },
             {
@@ -1248,7 +1334,7 @@
             },
             {
                 id: 'state',
-                title: 'Wachenstatus',
+                title: 'Gebäude aktivieren/deaktivieren',
                 unit: 'Wachen'
             },
             {
@@ -1263,8 +1349,13 @@
             },
             {
                 id: 'crew',
-                title: 'Personalzuweisung',
+                title: 'Fahrzeugpersonal zuweisen',
                 unit: 'Fahrzeuge'
+            },
+            {
+                id: 'recruit',
+                title: 'Personal verschieben',
+                unit: 'Wachen'
             }
         ];
 
@@ -1762,7 +1853,13 @@
 
         function invalidate() {
             prepared = null;
+            preparedScope = null;
+            totalPlan = null;
             startButton.disabled = true;
+            for (const controls of coreModuleControls.values()) {
+                controls.run.disabled = true;
+            }
+            recruitRun.disabled = true;
 
             if (!running) {
                 showPhaseCards([]);
@@ -1783,7 +1880,7 @@
             }
 
             startButton.disabled =
-                value || !prepared;
+                value || !prepared || preparedScope !== 'total';
 
             stopButton.disabled =
                 !isRun || cancelled;
@@ -1795,6 +1892,14 @@
                     node.disabled = value;
                 });
             }
+
+            for (const [id, controls] of coreModuleControls) {
+                controls.run.disabled = value || !prepared ||
+                    preparedScope !== id;
+            }
+            recruitRun.disabled = value || !prepared ||
+                preparedScope !== 'recruit';
+            quickSaveAll.disabled = value || !quickSnapshot;
 
             toolsMoveRun.disabled = value ||
                 !toolsSnapshot?.startsWith('{"kind":"move"');
@@ -1811,13 +1916,10 @@
             vehicleDeleteRun.disabled = value || !vehicleDeleteSnapshot;
             vehicleStatusRun.disabled = value || !vehicleStatusSnapshot;
             trailerRun.disabled = value || !trailerSnapshot;
-            recruitRun.disabled = value || !recruitSnapshot;
             shareRun.disabled = value || !shareSnapshot;
             recruitEducation.disabled = value ||
                 recruitMode.value !== 'trained';
-            quickDisabled.disabled = value || !quickForm;
-            quickOwnMissions.disabled = value || !quickForm;
-            quickSave.disabled = value || !quickForm;
+            quickUpdateButtons();
         }
 
         function syncBegin(store) {
@@ -2204,124 +2306,342 @@
             await saveCenters();
         };
 
-        const quickCenter = select([['', 'Leitstelle wählen']]);
-        const quickLoad = button('Einstellungen laden');
-        const quickDisabled = input('checkbox');
-        const quickOwnMissions = input('checkbox');
-        const quickSave = button('Leitstelle speichern', 'primary');
-        const quickStatus = el('p', '', 'Leitstelle auswählen und laden.');
-        let quickForm = null;
+        const quickPage = pages.get('quickSettings');
+        const quickSearch = input('search', 'Leitstellen suchen …');
+        const quickLoadAll = button('Alle Einstellungen laden', 'primary');
+        const quickPreview = button('Vorschau');
+        const quickSaveAll = button('Änderungen speichern', 'success');
+        const quickActiveOn = button('Alle deaktivieren');
+        const quickActiveOff = button('Alle aktivieren');
+        const quickOwnOn = button('Eigener Bereich: alle an');
+        const quickOwnOff = button('Eigener Bereich: alle aus');
+        const quickStatus = el('p', 'aio-muted',
+            'Einstellungen laden, dann Häkchen ändern und speichern.');
+        const quickTableBody = el('tbody');
+        const quickTable = el('table', 'aio-quick-table');
+        const quickScroll = el('div', 'aio-list aio-quick-scroll');
+        const quickProgress = el('div', 'aio-preview-progress');
+        const quickFill = el('div', 'aio-preview-fill');
+        const quickRows = new Map();
+        const quickPreviewList = el('pre', 'aio-log');
+        let quickSnapshot = null;
+        let quickBusy = false;
 
-        centersPage.append(
-            panel('Leitstelle Quick Settings',
-                'Deaktivierung und eigener Einsatzbereich einer Leitstelle.'
-            ),
-            row(field('Leitstelle', quickCenter), quickLoad),
-            row(
-                field('Leitstelle deaktivieren', quickDisabled),
-                field('Eigener Einsatzbereich', quickOwnMissions),
-                quickSave
-            ),
-            quickStatus
+        const quickHead = el('thead');
+        const quickHeading = el('tr');
+        for (const title of [
+            'Leitstelle', 'Leitstelle deaktivieren',
+            'Eigener Einsatzbereich', 'Status'
+        ]) {
+            quickHeading.append(el('th', '', title));
+        }
+        quickHead.append(quickHeading);
+        quickTable.append(quickHead, quickTableBody);
+        quickScroll.append(quickTable);
+        quickProgress.append(quickFill);
+        quickPage.append(
+            panel('Leitstellen-Einstellungen',
+                'Alle Leitstellen unabhängig von der Auswahl bearbeiten. ' +
+                'Nur geänderte Werte werden gespeichert.'),
+            quickSearch,
+            row(quickLoadAll, quickPreview, quickSaveAll),
+            row(quickActiveOn, quickActiveOff, quickOwnOn, quickOwnOff),
+            quickStatus,
+            quickProgress,
+            quickPreviewList,
+            quickScroll
         );
 
-        quickDisabled.disabled = true;
-        quickOwnMissions.disabled = true;
-        quickSave.disabled = true;
+        function quickChanged(record) {
+            return Boolean(record.form) && (
+                record.active.checked !== record.originalActive ||
+                record.own.checked !== record.originalOwn
+            );
+        }
 
-        quickCenter.onchange = () => {
-            quickForm = null;
-            quickDisabled.disabled = true;
-            quickOwnMissions.disabled = true;
-            quickSave.disabled = true;
-            quickStatus.textContent = 'Einstellungen neu laden.';
-        };
+        function quickUpdateButtons() {
+            const loaded = [...quickRows.values()].filter(item => item.form);
+            const changes = loaded.filter(quickChanged).length;
+            for (const item of quickRows.values()) {
+                item.active.disabled = busy || quickBusy || !item.form;
+                item.own.disabled = busy || quickBusy || !item.form;
+            }
+            quickLoadAll.disabled = busy || quickBusy;
+            quickSaveAll.disabled = busy || quickBusy || changes === 0 ||
+                !quickSnapshot;
+            for (const control of [quickActiveOn, quickActiveOff,
+                quickOwnOn, quickOwnOff]) {
+                control.disabled = busy || quickBusy ||
+                    loaded.length !== quickRows.size || !loaded.length;
+            }
+            if (!quickBusy) {
+                quickStatus.textContent = `${loaded.length} von ` +
+                    `${quickRows.size} Leitstellen geladen · ` +
+                    `${changes} Änderungen offen`;
+            }
+        }
 
-        quickLoad.onclick = async () => {
-            const id = Number(quickCenter.value);
+        function drawQuickSettings() {
+            const fragment = document.createDocumentFragment();
+            const known = new Set();
+            for (const center of centers.slice().sort((a, b) =>
+                String(a.caption ?? '').localeCompare(
+                    String(b.caption ?? ''), 'de'))) {
+                const id = Number(center.id);
+                known.add(id);
+                let record = quickRows.get(id);
+                if (!record) {
+                    const tr = el('tr');
+                    const active = input('checkbox');
+                    const own = input('checkbox');
+                    const state = el('span', 'aio-muted', 'Nicht geladen');
+                    active.disabled = true;
+                    own.disabled = true;
+                    active.onchange = own.onchange = () => {
+                        quickSnapshot = null;
+                        state.textContent = quickChanged(record)
+                            ? 'Geändert' : 'Unverändert';
+                        quickUpdateButtons();
+                    };
+                    const nameCell = el('td');
+                    nameCell.append(el('span', '',
+                        `${center.caption} (${id})`));
+                    for (const node of [nameCell, active, own, state]) {
+                        const cell = el('td');
+                        if (node === nameCell) {
+                            tr.append(node);
+                        } else {
+                            cell.append(node);
+                            tr.append(cell);
+                        }
+                    }
+                    record = { id, tr, active, own, state, form: null,
+                        originalActive: false, originalOwn: false };
+                    quickRows.set(id, record);
+                }
+                record.tr.cells[0].textContent = `${center.caption} (${id})`;
+                fragment.append(record.tr);
+            }
+            for (const id of quickRows.keys()) {
+                if (!known.has(id)) quickRows.delete(id);
+            }
+            quickTableBody.replaceChildren(fragment);
+            quickFilterRows();
+            quickUpdateButtons();
+        }
 
-            if (!id || !centers.some(center => Number(center.id) === id)) {
-                quickStatus.textContent = 'Leitstelle auswählen.';
+        function quickFilterRows() {
+            const query = quickSearch.value.trim().toLowerCase();
+            for (const record of quickRows.values()) {
+                record.tr.hidden = Boolean(query) &&
+                    !record.tr.cells[0].textContent.toLowerCase()
+                        .includes(query);
+            }
+        }
+
+        quickSearch.oninput = quickFilterRows;
+
+        function quickSetColumn(key, value) {
+            quickSnapshot = null;
+            for (const record of quickRows.values()) {
+                if (!record.form) continue;
+                record[key].checked = value;
+                record.state.textContent = quickChanged(record)
+                    ? 'Geändert' : 'Unverändert';
+            }
+            quickUpdateButtons();
+        }
+
+        quickActiveOn.onclick = () => quickSetColumn('active', true);
+        quickActiveOff.onclick = () => quickSetColumn('active', false);
+        quickOwnOn.onclick = () => quickSetColumn('own', true);
+        quickOwnOff.onclick = () => quickSetColumn('own', false);
+
+        function quickChanges() {
+            return [...quickRows.values()].filter(quickChanged).map(record => ({
+                id: record.id,
+                deactivate: record.active.checked,
+                ownArea: record.own.checked
+            }));
+        }
+
+        quickPreview.onclick = () => {
+            if (busy || quickBusy) return;
+            quickSnapshot = null;
+            if ([...quickRows.values()].some(record => !record.form)) {
+                quickStatus.textContent = 'Erst alle Leitstellen-Einstellungen laden.';
                 return;
             }
+            const changes = quickChanges();
+            quickPreviewList.textContent = changes.slice(0, 100)
+                .map(item => `${buildingLabel(item.id)}: ` +
+                    `${item.deactivate ? 'deaktiviert' : 'aktiv'} · ` +
+                    `eigener Einsatzbereich ${item.ownArea ? 'an' : 'aus'}`)
+                .join('\n');
+            if (changes.length > 100) quickPreviewList.textContent +=
+                `\n… und ${changes.length - 100} weitere Leitstellen`;
+            quickStatus.textContent = `${changes.length} Änderungen in der Vorschau.`;
+            if (changes.length) quickSnapshot = JSON.stringify({ plan: changes });
+            quickSaveAll.disabled = !quickSnapshot;
+        };
 
-            quickLoad.disabled = true;
-            quickStatus.textContent = 'Einstellungen werden geladen …';
+        async function loadQuickRecord(record) {
+            const doc = await fetchPage(`/buildings/${record.id}/edit`);
+            const activeName = 'building[active]';
+            const ownName = 'building[generate_own_missions]';
+            const form = [...doc.forms].find(node =>
+                node.querySelector(`input[type="checkbox"][name="${activeName}"]`) &&
+                node.querySelector(`input[type="checkbox"][name="${ownName}"]`));
+            if (!form) {
+                throw new Error('Einstellungsformular nicht gefunden.');
+            }
+            record.form = form;
+            record.originalActive = form.querySelector(
+                `input[type="checkbox"][name="${activeName}"]`).checked;
+            record.originalOwn = form.querySelector(
+                `input[type="checkbox"][name="${ownName}"]`).checked;
+            record.active.checked = record.originalActive;
+            record.own.checked = record.originalOwn;
+            record.active.disabled = busy || quickBusy;
+            record.own.disabled = busy || quickBusy;
+            record.state.textContent = 'Unverändert';
+        }
 
+        quickLoadAll.onclick = async () => {
+            if (busy || quickBusy) return;
+            const pending = [...quickRows.values()].filter(item =>
+                !item.form || !quickChanged(item));
+            if (!pending.length) return;
+            quickSnapshot = null;
+            quickBusy = true;
+            cancelled = false;
+            setBusy(true, true);
+            quickFill.style.width = '0%';
+            let next = 0;
+            let done = 0;
+            let errors = 0;
+            quickStatus.textContent = `${pending.length} Einstellungen laden …`;
             try {
-                const doc = await fetchPage(`/buildings/${id}/edit`);
-                const form = [...doc.forms].find(node =>
-                    node.querySelector('[name="building[active]"]') &&
-                    node.querySelector(
-                        '[name="building[generate_own_missions]"]'
-                    )
-                );
-
-                if (!form) {
-                    throw new Error('Einstellungsformular nicht gefunden.');
-                }
-
-                quickForm = form;
-                quickDisabled.checked = form.querySelector(
-                    '[name="building[active]"]'
-                ).checked;
-                quickOwnMissions.checked = form.querySelector(
-                    '[name="building[generate_own_missions]"]'
-                ).checked;
-                quickDisabled.disabled = false;
-                quickOwnMissions.disabled = false;
-                quickSave.disabled = false;
-                quickStatus.textContent = 'Einstellungen geladen.';
+                await Promise.all(Array.from({ length: 3 }, async () => {
+                    while (!cancelled && next < pending.length) {
+                        const record = pending[next++];
+                        try {
+                            await loadQuickRecord(record);
+                        } catch (error) {
+                            errors++;
+                            record.form = null;
+                            record.active.disabled = true;
+                            record.own.disabled = true;
+                            record.state.textContent = `Laden fehlgeschlagen: ` +
+                                error.message;
+                            moduleError('Leitstellen-Einstellungen',
+                                `Laden · ${buildingLabel(record.id)}`, error);
+                        }
+                        done++;
+                        quickFill.style.width =
+                            `${Math.round(done / pending.length * 100)}%`;
+                        quickStatus.textContent = `${done}/${pending.length} geladen` +
+                            ` · ${errors} Fehler`;
+                        await sleep(ACTION_DELAY);
+                    }
+                }));
             } catch (error) {
-                quickForm = null;
-                quickStatus.textContent = `Fehler: ${error.message}`;
+                errors++;
+                moduleError('Leitstellen-Einstellungen',
+                    'Sammelladen', error);
             } finally {
-                quickLoad.disabled = false;
+                const stopped = cancelled;
+                cancelled = false;
+                quickBusy = false;
+                setBusy(false);
+                quickSnapshot = null;
+                quickUpdateButtons();
+                quickStatus.textContent += stopped ? ' · angehalten'
+                    : errors ? ` · ${errors} Fehler, siehe Tabelle`
+                        : ' · abgeschlossen';
             }
         };
 
-        quickSave.onclick = async () => {
-            if (!quickForm) {
+        quickSaveAll.onclick = async () => {
+            if (busy || quickBusy) return;
+            const changes = [...quickRows.values()].filter(quickChanged);
+            if (!changes.length || !quickSnapshot) return;
+            if (JSON.stringify({ plan: quickChanges() }) !== quickSnapshot) {
+                quickSnapshot = null;
+                quickStatus.textContent = 'Auswahl geändert – Vorschau neu erstellen.';
                 return;
             }
-
-            quickSave.disabled = true;
-            quickStatus.textContent = 'Einstellungen werden gespeichert …';
-
+            if (!suppressCoreConfirm &&
+                !window.confirm(`${changes.length} Leitstellen ändern?`)) return;
+            quickBusy = true;
+            cancelled = false;
+            setBusy(true, true);
+            quickFill.style.width = '0%';
+            let next = 0;
+            let done = 0;
+            let errors = 0;
+            quickStatus.textContent = `${changes.length} Leitstellen speichern …`;
             try {
-                quickForm.querySelector(
-                    '[name="building[active]"]'
-                ).checked = quickDisabled.checked;
-                quickForm.querySelector(
-                    '[name="building[generate_own_missions]"]'
-                ).checked = quickOwnMissions.checked;
-                const action = new URL(
-                    quickForm.getAttribute('action') ||
-                        `/buildings/${quickCenter.value}`,
-                    location.origin
-                );
-                const response = await fetch(action.href, {
-                    method: (quickForm.getAttribute('method') || 'post')
-                        .toUpperCase(),
-                    credentials: 'same-origin',
-                    body: new FormData(quickForm),
-                    headers: { Accept: 'text/html' }
-                });
-
-                if (!response.ok) {
-                    throw new Error(`Speichern HTTP ${response.status}`);
-                }
-
-                quickStatus.textContent = 'Gespeichert.';
+                await Promise.all(Array.from({ length: 3 }, async () => {
+                    while (!cancelled && next < changes.length) {
+                        const record = changes[next++];
+                        try {
+                            const active = record.form.querySelector(
+                                'input[type="checkbox"][name="building[active]"]');
+                            const own = record.form.querySelector(
+                                'input[type="checkbox"][name="building[generate_own_missions]"]');
+                            active.checked = record.active.checked;
+                            own.checked = record.own.checked;
+                            const action = new URL(record.form.getAttribute('action') ||
+                                `/buildings/${record.id}`, location.origin);
+                            if (action.origin !== location.origin) {
+                                throw new Error('Formularziel außerhalb der Spielseite.');
+                            }
+                            const response = await fetch(action.href, {
+                                method: (record.form.getAttribute('method') || 'post')
+                                    .toUpperCase(),
+                                credentials: 'same-origin',
+                                body: new FormData(record.form),
+                                headers: { Accept: 'text/html' }
+                            });
+                            if (!response.ok) {
+                                throw new Error(`Speichern HTTP ${response.status}`);
+                            }
+                            record.originalActive = record.active.checked;
+                            record.originalOwn = record.own.checked;
+                            record.state.textContent = 'Gespeichert';
+                        } catch (error) {
+                            errors++;
+                            record.state.textContent = `Speichern fehlgeschlagen: ` +
+                                error.message;
+                            moduleError('Leitstellen-Einstellungen',
+                                `Speichern · ${buildingLabel(record.id)}`, error);
+                        }
+                        done++;
+                        quickFill.style.width =
+                            `${Math.round(done / changes.length * 100)}%`;
+                        quickStatus.textContent = `${done}/${changes.length} gespeichert` +
+                            ` · ${errors} Fehler`;
+                        await sleep(ACTION_DELAY);
+                    }
+                }));
                 await loadBuildings(true);
                 drawCenters();
-                quickForm = null;
-                quickDisabled.disabled = true;
-                quickOwnMissions.disabled = true;
             } catch (error) {
-                quickStatus.textContent = `Fehler: ${error.message}`;
+                errors++;
+                moduleError('Leitstellen-Einstellungen',
+                    'Sammelspeichern', error);
             } finally {
-                quickSave.disabled = !quickForm;
+                const stopped = cancelled;
+                cancelled = false;
+                quickBusy = false;
+                setBusy(false);
+                quickUpdateButtons();
+                quickStatus.textContent += stopped ? ' · angehalten'
+                    : errors ? ` · ${errors} Fehler, siehe Tabelle`
+                        : ' · abgeschlossen';
+                finishModule('Leitstellen-Einstellungen',
+                    Math.max(0, done - errors), errors, stopped);
             }
         };
 
@@ -3011,9 +3331,7 @@
                     `Vorlage gespeichert: ${template.name}`
                 );
             } catch (error) {
-                log(
-                    `FEHLER: ${error.message}`
-                );
+                moduleError('Vorlagen', 'Speichern', error);
             }
         };
 
@@ -3027,23 +3345,17 @@
                 return;
             }
 
-            const updated = {
-                ...templates
-            };
-
-            delete updated[id];
-
-            await GM.setValue(
-                templatesKey,
-                updated
-            );
-
-            templates = updated;
-
-            refreshTemplatePicker();
-            loadTemplate();
-
-            log('Vorlage gelöscht.');
+            try {
+                const updated = { ...templates };
+                delete updated[id];
+                await GM.setValue(templatesKey, updated);
+                templates = updated;
+                refreshTemplatePicker();
+                loadTemplate();
+                log('Vorlage gelöscht.');
+            } catch (error) {
+                moduleError('Vorlagen', 'Löschen', error);
+            }
         };
 
         bepolPreset.onclick = () => {
@@ -3073,11 +3385,97 @@
         // =================================================
 
         const runPage = pages.get('run');
+        const includeCore = input('checkbox');
+        includeCore.checked = false;
+        const corePhaseIds = ['level', 'extensions', 'state', 'vehicle', 'max', 'crew'];
+        const queuedCorePhases = new Set();
+        const queuedManualModules = new Set();
+        const manualModules = new Map();
+        let previewScope = null;
 
         runPage.append(panel(
-            'Ablaufsteuerung',
-            'Die Vorschau zeigt nur Arbeitsschritte mit offenen Aufgaben.'
+            'Gesamtlauf',
+            'Nur ausdrücklich hinzugefügte Module werden ausgeführt.'
         ));
+        const queuedModulesText = el('p', 'aio-muted', 'Noch keine Module hinzugefügt.');
+        const totalProgressText = el('p', 'aio-muted');
+        const totalProgressBar = el('div', 'aio-preview-progress');
+        const totalProgressFill = el('div', 'aio-preview-fill');
+        totalProgressBar.append(totalProgressFill);
+        totalProgressBar.hidden = true;
+        runPage.append(queuedModulesText, totalProgressText, totalProgressBar);
+
+        function scopedTemplate(template, phases) {
+            if (!template || !phases) return template;
+            return {
+                ...template,
+                level: phases.has('level') ? template.level : null,
+                extensions: phases.has('extensions') ? template.extensions : [],
+                enabled: phases.has('state') ? template.enabled : null,
+                vehicles: phases.has('vehicle') || phases.has('max') ||
+                    phases.has('crew')
+                    ? template.vehicles.map(rule => ({
+                        ...rule,
+                        count: phases.has('vehicle') ? rule.count : null,
+                        max: phases.has('max') ? rule.max : null,
+                        crew: phases.has('crew') ? rule.crew : null
+                    })).filter(rule => rule.count != null ||
+                        rule.max != null || rule.crew != null)
+                    : []
+            };
+        }
+
+        function updateQueuedModules() {
+            includeCore.checked = queuedCorePhases.size > 0;
+            const names = corePhaseIds.filter(id => queuedCorePhases.has(id))
+                .map(id => PHASES.find(phase => phase.id === id).title);
+            if (recruitEnabled.checked) names.push('Personal verschieben');
+            for (const id of queuedManualModules) {
+                names.push(manualModules.get(id)?.title ?? id);
+            }
+            queuedModulesText.textContent = names.length
+                ? `Im Gesamtlauf: ${names.join(' · ')}`
+                : 'Noch keine Module hinzugefügt.';
+            invalidate();
+        }
+
+        for (const id of corePhaseIds) {
+            const title = PHASES.find(phase => phase.id === id).title;
+            const preview = button('Vorschau');
+            const run = button('Starten', 'primary');
+            const add = button('Zum Gesamtlauf');
+            const feedback = el('p', 'aio-muted', 'Noch keine Vorschau.');
+            run.disabled = true;
+            preview.onclick = async () => {
+                previewScope = new Set([id]);
+                await previewButton.onclick();
+                run.disabled = !prepared || preparedScope !== id;
+                feedback.textContent = preparedScope === id
+                    ? planText.textContent : 'Vorschau fehlgeschlagen. Protokoll prüfen.';
+                startButton.disabled = true;
+            };
+            run.onclick = async () => {
+                if (!prepared || preparedScope !== id) return;
+                await startButton.onclick();
+            };
+            add.onclick = () => {
+                if (queuedCorePhases.has(id)) queuedCorePhases.delete(id);
+                else queuedCorePhases.add(id);
+                add.textContent = queuedCorePhases.has(id)
+                    ? 'Aus Gesamtlauf entfernen' : 'Zum Gesamtlauf';
+                updateQueuedModules();
+            };
+            coreModuleControls.set(id, { preview, run, add });
+            const target = id === 'level' || id === 'state'
+                ? pages.get('buildings')
+                : id === 'extensions' ? pages.get('extensions')
+                : pages.get('vehicles');
+            target.append(panel(title,
+                id === 'max' || id === 'crew'
+                    ? 'Nur Fahrzeuge mit abweichendem Sollwert.'
+                    : 'Nur noch offene Änderungen.'),
+                row(preview, run, add), feedback);
+        }
 
         const summary = el(
             'div',
@@ -3564,9 +3962,26 @@
             invalidate();
             setBusy(true);
             drawSummary();
+            let previewStep = 'Einstellungen prüfen';
 
             try {
-                const template = readTemplate();
+                const activePhases = previewScope ?? new Set(queuedCorePhases);
+                const includeRecruit = previewScope
+                    ? previewScope.has('recruit')
+                    : recruitEnabled.checked;
+                let template = activePhases.size
+                    ? scopedTemplate(readTemplate(), activePhases) : null;
+                if (template && template.level == null &&
+                    template.enabled == null &&
+                    !template.extensions.length && !template.vehicles.length) {
+                    if (!includeRecruit) {
+                        throw new Error(
+                            'Keine Gebäude-, Erweiterungs- oder Fahrzeugaktion ' +
+                            'gewählt. Einstellungen prüfen und Vorschau neu erstellen.'
+                        );
+                    }
+                    template = null;
+                }
                 const ids = [...selectedBuildings];
 
                 if (!selectedCenters.size) {
@@ -3589,12 +4004,15 @@
                     '--- API-v2-Abgleich vor der Vorschau ---'
                 );
 
+                previewStep = 'Gebäude-API abgleichen';
                 await loadBuildings(true);
 
-                if (template.vehicles.length) {
+                if (template?.vehicles.length) {
+                    previewStep = 'Fahrzeug-API abgleichen';
                     await loadVehicles(true);
                 }
 
+                if (template) {
                 const valid = new Set(
                     (
                         buildingsByType.get(
@@ -3616,6 +4034,7 @@
                         'Wachenauswahl stimmt nicht mit Leitstellen überein.'
                     );
                 }
+                }
 
                 log(
                     '--- Soll-Ist-Ausführungsplan ---'
@@ -3630,6 +4049,7 @@
                     0,
                     ids.length
                 );
+                previewStep = 'ausgewählte Wachen auswerten';
 
                 for (
                     let index = 0;
@@ -3648,12 +4068,11 @@
                             );
                         }
 
-                        const job = buildJob(
-                            building,
-                            template
-                        );
+                        const job = template
+                            ? buildJob(building, template)
+                            : null;
 
-                        if (job.hasWork) {
+                        if (job?.hasWork) {
                             jobs.push(job);
 
                             if (shown < DETAIL_LIMIT) {
@@ -3673,7 +4092,7 @@
                         errors++;
 
                         log(
-                            `FEHLER ${buildingLabel(id)}: ` +
+                            `FEHLER Vorschau · Wache ${buildingLabel(id)}: ` +
                             error.message
                         );
                     }
@@ -3701,6 +4120,36 @@
                 // Nur Wachen mit offenen Gebäude-/Kaufaktionen vormerken.
                 const lists = splitPlan(jobs);
                 const phaseIds = phaseIdsForPlan(jobs, lists);
+                let recruitment = null;
+                let recruitSkippedReason = '';
+                if (includeRecruit) {
+                    previewStep = 'Personalverschiebung planen';
+                    const wantedType = Number(recruitType.value);
+                    const matching = selectedToolBuildings().some(building =>
+                        Number(building.building_type) === wantedType);
+                    if (template && !matching) {
+                        recruitSkippedReason =
+                            'Personalverschiebung nicht eingeplant: ' +
+                            `Unter „Personal“ sind ${recruitType.selectedOptions[0]
+                                ?.textContent ?? 'andere Zielwachen'} eingestellt, ` +
+                            'unter „Gebäude“ ist keine passende Wache ' +
+                            'ausgewählt. Andere Phasen bleiben erhalten.';
+                        recruitStatus.textContent = recruitSkippedReason;
+                        log(`HINWEIS ${recruitSkippedReason}`);
+                    } else {
+                        recruitment = prepareRecruitment();
+                    }
+                }
+
+                if (recruitment?.targets.length) {
+                    phaseIds.push('recruit');
+                }
+
+                if (!template && !recruitment) {
+                    throw new Error('Mindestens ein Modul für den Ablauf wählen.');
+                }
+
+                previewStep = 'Arbeitsphasen anzeigen';
 
                 prepared = {
                     createdAt: Date.now(),
@@ -3711,8 +4160,13 @@
                     phaseIds,
                     buildingJobs: lists.buildingJobs,
                     initialMaxTasks: lists.maxTasks,
-                    initialCrewTasks: lists.crewTasks
+                    initialCrewTasks: lists.crewTasks,
+                    recruitment,
+                    recruitSkippedReason
                 };
+                preparedScope = previewScope?.size === 1
+                    ? [...previewScope][0] : 'total';
+                prepared.scope = preparedScope;
 
                 const phaseOneSkipped =
                     ids.length - lists.buildingJobs.length;
@@ -3725,11 +4179,21 @@
                     `Ausgewählte Wachen: ${fmt(ids.length)}`
                 );
 
-                log(
-                    `Vollständig fertig: ${fmt(skipped)}`
-                );
+                if (template) {
+                    log(`${recruitment ? 'Kernaufgaben bereits erledigt' :
+                        'Vollständig fertig'}: ${fmt(skipped)}`);
+                    log(`${fmt(phaseOneSkipped)} Wachen ohne Gebäude- ` +
+                        'oder Kaufaktionen.');
+                }
 
-                log(`${fmt(phaseOneSkipped)} Wachen ohne Gebäude- oder Kaufaktionen.`);
+                if (recruitment) {
+                    log(`Personal-Zielwachen: ${fmt(
+                        recruitment.targets.length
+                    )}`);
+                    log(`Personal bereits bei Soll: ${fmt(
+                        recruitment.alreadyComplete
+                    )}`);
+                }
 
                 const newVehicleRules = jobs.reduce(
                     (sum, job) =>
@@ -3773,6 +4237,11 @@
                     }
                 }
 
+                if (recruitment) {
+                    previewPhase('recruit', recruitment.targets.length,
+                        `${fmt(recruitment.targets.length)} Zielwachen`);
+                }
+
                 const phaseSummary = phaseIds.map(id => {
                     const config = PHASES.find(item => item.id === id);
                     const count = progressCards[id].total;
@@ -3780,9 +4249,14 @@
                 });
 
                 planText.textContent = phaseSummary.length
-                    ? `${fmt(skipped)} Wachen vollständig fertig · ` +
-                        phaseSummary.join(' · ')
+                    ? (template
+                        ? `${fmt(skipped)} Wachen ohne Kernaufgaben · `
+                        : '') + phaseSummary.join(' · ')
                     : 'Alle ausgewählten Wachen sind bereits fertig.';
+
+                if (recruitSkippedReason) {
+                    planText.textContent += ` · ${recruitSkippedReason}`;
+                }
 
                 setStatus(
                     'Arbeitsplan bereit'
@@ -3791,14 +4265,10 @@
                 log(`${phaseIds.length} benötigte Arbeitsphasen erstellt.`);
 
             } catch (error) {
-                log(
-                    `FEHLER: ${error.message}`
-                );
-
-                setStatus(
-                    'Vorschau fehlgeschlagen'
-                );
+                moduleError('Vorschau', previewStep, error, planText);
+                setStatus(`Vorschau fehlgeschlagen · ${previewStep}`);
             } finally {
+                previewScope = null;
                 setBusy(false);
             }
         };
@@ -4186,6 +4656,10 @@
             const tasks = [];
 
             for (const job of snapshot.jobs) {
+                if (!job.hasPersonnel) {
+                    continue;
+                }
+
                 /* Reine Personalaufträge benötigen keine Gebäude- oder
                  * Kaufphase. Fehlerhafte Gebäudeaktionen sperren hingegen
                  * die abhängigen Personalaufträge dieser Wache. */
@@ -4298,7 +4772,7 @@
         // PHASE 2: MAXIMALPERSONAL
         // =================================================
 
-        async function runMaxPhase(tasks) {
+        async function runMaxPhase(tasks, onError = () => {}) {
             const maxTasks = tasks.filter(
                 task => task.maxNeeded
             );
@@ -4381,6 +4855,7 @@
                         }
                     } catch (exception) {
                         error = true;
+                        onError('Maximalpersonal', detail, exception);
 
                         log(
                             `FEHLER Maximalpersonal ${detail}: ` +
@@ -4420,7 +4895,7 @@
         // PHASE 3: PERSONALZUWEISUNG
         // =================================================
 
-        async function runCrewPhase(tasks) {
+        async function runCrewPhase(tasks, onError = () => {}) {
             const crewTasks = tasks.filter(
                 task => task.crewNeeded
             );
@@ -4477,6 +4952,7 @@
                     );
                 } catch (exception) {
                     error = true;
+                    onError('Personalzuweisung', detail, exception);
 
                     log(
                         `FEHLER Personal ${detail}: ` +
@@ -4512,6 +4988,7 @@
             if (busy || !prepared) {
                 return;
             }
+            lastCoreResult = null;
 
             if (
                 Date.now() - prepared.createdAt >
@@ -4533,7 +5010,7 @@
 
             const snapshot = prepared;
 
-            if (!snapshot.jobs.length) {
+            if (!snapshot.jobs.length && !snapshot.recruitment?.targets.length) {
                 log(
                     'Alle ausgewählten Wachen sind bereits fertig.'
                 );
@@ -4552,6 +5029,8 @@
                 const count = BUILDING_STAGES.includes(id)
                     ? snapshot.buildingJobs.filter(job =>
                         jobNeedsStage(job, id)).length
+                    : id === 'recruit'
+                        ? snapshot.recruitment.targets.length
                     : id === 'max'
                         ? snapshot.initialMaxTasks.length
                         : snapshot.initialCrewTasks.length;
@@ -4560,8 +5039,11 @@
                     `${count} ${config.unit}`;
             });
 
-            if (!window.confirm(
-                `${snapshot.jobs.length} Wachen mit offenen Aufgaben.\n\n` +
+            if (!suppressCoreConfirm && !window.confirm(
+                `${snapshot.jobs.length} Wachen mit Kernaufgaben` +
+                (snapshot.recruitment
+                    ? `, ${snapshot.recruitment.targets.length} Personal-Zielwachen`
+                    : '') + '.\n\n' +
                 selectedPhases.join('\n') + '\n\n' +
                 (snapshot.phaseIds.includes('vehicle')
                     ? 'Neue Fahrzeuge können nach dem Kauf dazukommen.\n\n'
@@ -4582,10 +5064,12 @@
 
             const ledger = new Map();
             const phaseOneSuccessful = new Set();
+            const runErrors = [];
 
             let failed = 0;
             let verificationFailed = false;
             let runStarted = false;
+            let runStep = 'Ablauf-Sperre prüfen';
 
             try {
                 if (!navigator.locks?.request) {
@@ -4616,6 +5100,7 @@
                             if (!snapshot.phaseIds.includes(stage)) continue;
 
                             const config = PHASES.find(item => item.id === stage);
+                            runStep = config.title;
                             const stageJobs = snapshot.buildingJobs.filter(
                                 job => jobNeedsStage(job, stage)
                             );
@@ -4650,7 +5135,12 @@
                                         failed++;
                                         error = true;
                                         failedBuildings.add(job.id);
-                                        log(`FEHLER ${detail}: ${exception.message}`);
+                                        runErrors.push(
+                                            `${config.title} · ${detail}: ` +
+                                            exception.message
+                                        );
+                                        log(`FEHLER ${config.title} · ` +
+                                            `${detail}: ${exception.message}`);
                                     }
                                 }
 
@@ -4676,6 +5166,7 @@
                         // =================================
 
                         if (ledger.size) {
+                            runStep = 'Fahrzeugkäufe bestätigen';
                             try {
                                 await verifyPurchases(
                                     ledger
@@ -4683,13 +5174,16 @@
                             } catch (exception) {
                                 verificationFailed = true;
                                 failed++;
+                                runErrors.push(
+                                    `Fahrzeugprüfung: ${exception.message}`
+                                );
 
                                 log(
                                     'FEHLER Fahrzeugprüfung: ' +
                                     exception.message
                                 );
                             }
-                        } else {
+                        } else if (snapshot.phaseIds.includes('vehicle')) {
                             log(
                                 'Kein Fahrzeugkauf durchgeführt. ' +
                                 'Fahrzeug-API-Abgleich übersprungen.'
@@ -4704,31 +5198,33 @@
                         // PERSONALAUFTRÄGE
                         // =================================
 
-                        const tasks = createPersonnelQueue(
-                            snapshot,
-                            ledger,
-                            phaseOneSuccessful,
-                            verificationFailed
-                        );
+                        const hasPersonnelPhases =
+                            snapshot.phaseIds.includes('max') ||
+                            snapshot.phaseIds.includes('crew');
+                        runStep = 'Fahrzeugpersonal planen';
+                        const tasks = hasPersonnelPhases
+                            ? createPersonnelQueue(
+                                snapshot,
+                                ledger,
+                                phaseOneSuccessful,
+                                verificationFailed
+                            )
+                            : [];
 
-                        const maxCount = tasks.filter(
-                            task => task.maxNeeded
-                        ).length;
+                        if (hasPersonnelPhases) {
+                            log('\n--- Personalplanung ---');
 
-                        const crewCount = tasks.filter(
-                            task => task.crewNeeded
-                        ).length;
+                            if (snapshot.phaseIds.includes('max')) {
+                                log(`Maximalpersonal: ${fmt(
+                                    tasks.filter(task => task.maxNeeded).length
+                                )} Fahrzeuge`);
+                            }
 
-                        log(
-                            '\n--- Personalplanung ---'
-                        );
-
-                        if (snapshot.phaseIds.includes('max')) {
-                            log(`Maximalpersonal: ${fmt(maxCount)} Fahrzeuge`);
-                        }
-
-                        if (snapshot.phaseIds.includes('crew')) {
-                            log(`Personalzuweisung: ${fmt(crewCount)} Fahrzeuge`);
+                            if (snapshot.phaseIds.includes('crew')) {
+                                log(`Personalzuweisung: ${fmt(
+                                    tasks.filter(task => task.crewNeeded).length
+                                )} Fahrzeuge`);
+                            }
                         }
 
                         // =================================
@@ -4736,7 +5232,15 @@
                         // =================================
 
                         if (snapshot.phaseIds.includes('max')) {
-                            failed += await runMaxPhase(tasks);
+                            runStep = 'Maximalpersonal';
+                            failed += await runMaxPhase(
+                                tasks,
+                                (phase, detail, exception) =>
+                                    runErrors.push(
+                                        `${phase} · ${detail}: ` +
+                                        exception.message
+                                    )
+                            );
                         }
 
                         if (cancelled) {
@@ -4748,7 +5252,27 @@
                         // =================================
 
                         if (snapshot.phaseIds.includes('crew')) {
-                            failed += await runCrewPhase(tasks);
+                            runStep = 'Personalzuweisung';
+                            failed += await runCrewPhase(
+                                tasks,
+                                (phase, detail, exception) =>
+                                    runErrors.push(
+                                        `${phase} · ${detail}: ` +
+                                        exception.message
+                                    )
+                            );
+                        }
+
+                        if (cancelled) {
+                            return;
+                        }
+
+                        if (snapshot.phaseIds.includes('recruit')) {
+                            runStep = 'Polizei-/BePo-Personal verschieben';
+                            failed += await runRecruitment(
+                                snapshot.recruitment,
+                                detail => runErrors.push(detail)
+                            );
                         }
                     }
                 );
@@ -4775,33 +5299,41 @@
                     );
                 }
 
-                const purchases = [
-                    ...ledger.values()
-                ];
+                if (snapshot.phaseIds.includes('vehicle')) {
+                    const purchases = [...ledger.values()];
 
-                log(
-                    `Fahrzeuge angefordert: ${fmt(
-                        purchases.reduce(
-                            (sum, item) =>
-                                sum + item.requested,
-                            0
-                        )
-                    )}`
-                );
+                    log(`Fahrzeuge angefordert: ${fmt(
+                        purchases.reduce((sum, item) =>
+                            sum + item.requested, 0)
+                    )}`);
+                    log(`Kaufanfragen: ${fmt(
+                        purchases.reduce((sum, item) =>
+                            sum + item.requests, 0)
+                    )}`);
+                }
 
-                log(
-                    `Kaufanfragen: ${fmt(
-                        purchases.reduce(
-                            (sum, item) =>
-                                sum + item.requests,
-                            0
-                        )
-                    )}`
-                );
+                if (snapshot.recruitment) {
+                    log(`Personal-Zielwachen: ${fmt(
+                        snapshot.recruitment.targets.length
+                    )}`);
+                }
 
                 log(
                     `Fehler: ${fmt(failed)}`
                 );
+
+                if (runErrors.length) {
+                    log('\n--- Fehlerdetails ---');
+
+                    for (const detail of runErrors.slice(0, 50)) {
+                        log(`FEHLER ${detail}`);
+                    }
+
+                    if (runErrors.length > 50) {
+                        log(`${runErrors.length - 50} weitere Fehler ` +
+                            'stehen im vorangehenden Protokoll.');
+                    }
+                }
 
                 setPhase(
                     cancelled
@@ -4810,17 +5342,31 @@
                             ? 'Abgeschlossen mit Fehlern'
                             : 'Abgeschlossen'
                 );
+                lastCoreResult = {
+                    done: snapshot.phaseIds.reduce((sum, id) =>
+                        sum + Math.max(0, progressCards[id].done -
+                            progressCards[id].errors), 0),
+                    errors: failed,
+                    stopped: cancelled,
+                    fatal: false
+                };
+                showCompletion(snapshot.scope === 'total'
+                    ? 'Gesamtlauf'
+                    : PHASES.find(phase => phase.id === snapshot.scope)
+                        ?.title ?? 'Modul',
+                    lastCoreResult.done,
+                    failed, cancelled);
 
             } catch (error) {
-                log(
-                    `FEHLER: ${error.message}`
-                );
-
-                setPhase(
-                    cancelled
-                        ? 'Angehalten'
-                        : 'Fehler'
-                );
+                if (cancelled) {
+                    setPhase('Angehalten');
+                } else {
+                    moduleError('Ablauf', runStep, error, phaseText);
+                    setStatus(`Ablauf fehlgeschlagen · ${runStep}`);
+                }
+                lastCoreResult = {
+                    done: 0, errors: 1, stopped: cancelled, fatal: true
+                };
             } finally {
                 cancelled = false;
                 setBusy(false);
@@ -4952,11 +5498,177 @@
             delete: 'Wachen löschen'
         };
 
+        function hasAutomaticHiring(building) {
+            return building.hiring_automatic === true ||
+                building.hiring_automatic === 1 ||
+                building.hiring_automatic === '1' ||
+                building.hiring_automatic === 'true';
+        }
+
+        function needsStaffAction(building, target, automatic) {
+            return Number(building.personal_count_target) !== target ||
+                (automatic && !hasAutomaticHiring(building));
+        }
+
         function selectedToolBuildings() {
             return [...selectedBuildings]
                 .map(id => buildingById.get(Number(id)))
                 .filter(Boolean)
                 .sort((a, b) => Number(a.id) - Number(b.id));
+        }
+
+        let staffCenterRows = new Map();
+
+        function staffRowsFromDocument(doc) {
+            const table = doc.querySelector('#building_table') ??
+                doc.querySelector('table');
+            const rows = new Map();
+            if (!table) {
+                for (const link of doc.querySelectorAll(
+                    'a.btn-hire[duration="automatic"], ' +
+                    'a.btn-hire[data-duration="automatic"]')) {
+                    const href = link.getAttribute('href') ?? '';
+                    const id = Number(href.match(
+                        /\/buildings\/(\d+)\/hire_do\/automatic(?:[/?#]|$)/)?.[1]);
+                    if (Number.isSafeInteger(id) && id > 0) {
+                        rows.set(id, { href, target: null });
+                    }
+                }
+                return rows;
+            }
+
+            const headers = [...table.querySelectorAll('thead th')];
+            const targetColumn = headers.findIndex(node =>
+                /personal\s*\(soll\)/i.test(node.textContent ?? ''));
+
+            for (const row of table.querySelectorAll('tbody tr')) {
+                const hireLink = row.querySelector(
+                    'a.btn-hire[duration="automatic"], ' +
+                    'a.btn-hire[data-duration="automatic"]');
+                const href = hireLink?.getAttribute('href') ?? '';
+                const buildingLink = [...row.querySelectorAll('a[href]')]
+                    .map(node => node.getAttribute('href') ?? '')
+                    .find(value => /^\/buildings\/\d+\/?(?:\?.*)?$/.test(value));
+                const id = Number(href.match(
+                    /\/buildings\/(\d+)\/hire_do\/automatic(?:[/?#]|$)/)?.[1]
+                    ?? buildingLink?.match(/^\/buildings\/(\d+)/)?.[1]);
+                if (!Number.isSafeInteger(id) || id <= 0) continue;
+
+                const rawTarget = targetColumn >= 0
+                    ? row.cells[targetColumn]?.textContent?.trim() : null;
+                const target = rawTarget && /^\d[\d.\s]*$/.test(rawTarget)
+                    ? Number(rawTarget.replace(/[^\d]/g, '')) : null;
+                rows.set(id, { href, target });
+            }
+            return rows;
+        }
+
+        async function loadStaffCenterRows(center, requireHire) {
+            try {
+                const doc = await fetchPage(
+                    `/buildings/${center}/leitstelle-buildings`);
+                const rows = staffRowsFromDocument(doc);
+                if (rows.size && (!requireHire ||
+                    [...rows.values()].some(item => item.href))) return rows;
+            } catch (error) {
+                if (error.message === 'Anmeldung erforderlich.') throw error;
+                log(`Leitstelle ${center}: Tabellenabruf: ${error.message}`);
+            }
+
+            // Einige Leitstellenseiten füllen die Tabelle erst nach dem
+            // Öffnen des Gebäudetabs per JavaScript.
+            const frame = el('iframe');
+            frame.style.cssText =
+                'position:absolute;left:-10000px;top:0;width:1px;height:1px';
+            const loaded = new Promise((resolve, reject) => {
+                const timer = setTimeout(() =>
+                    reject(new Error('Leitstellenseite lädt nicht.')), 20000);
+                frame.onload = () => {
+                    clearTimeout(timer);
+                    resolve();
+                };
+                frame.onerror = () => {
+                    clearTimeout(timer);
+                    reject(new Error('Leitstellenseite nicht erreichbar.'));
+                };
+            });
+            frame.src = `/buildings/${center}`;
+            document.body.append(frame);
+            try {
+                await loaded;
+                const frameDoc = frame.contentDocument;
+                if (!frameDoc) {
+                    throw new Error('Leitstellenseite nicht zugreifbar.');
+                }
+                frameDoc.querySelector(
+                    'a[href="#tab_buildings"], ' +
+                    'a[data-target="#tab_buildings"]')?.click();
+                const timeoutAt = Date.now() + 20000;
+                while (Date.now() < timeoutAt && !cancelled) {
+                    const found = staffRowsFromDocument(frameDoc);
+                    if (found.size) return found;
+                    await sleep(100);
+                }
+                throw new Error('Gebäudetabelle mit Automatik-Links ' +
+                    'nicht geladen.');
+            } finally {
+                frame.remove();
+            }
+        }
+
+        async function loadSelectedStaffRows() {
+            const target = Number(toolsStaffTarget.value);
+            const candidates = selectedToolBuildings().filter(building =>
+                needsStaffAction(building, target, toolsAutomatic.checked));
+            const centersToLoad = [...new Set(candidates
+                .map(building => centerId(building)))];
+            if (centersToLoad.some(id => !id)) {
+                throw new Error('Leitstelle einer Wache nicht bekannt.');
+            }
+            const result = new Map();
+            const errors = [];
+            let next = 0;
+            let done = 0;
+            toolsProgressFill.style.width = '0%';
+            await Promise.all(Array.from({ length: 3 }, async () => {
+                while (!cancelled && next < centersToLoad.length) {
+                    const center = centersToLoad[next++];
+                    try {
+                        const requireHire = toolsAutomatic.checked &&
+                            candidates.some(building =>
+                                centerId(building) === center &&
+                                !hasAutomaticHiring(building));
+                        const rows = await loadStaffCenterRows(
+                            center, requireHire);
+                        for (const [id, state] of rows) result.set(id, state);
+                    } catch (error) {
+                        errors.push(`${buildingLabel(center)}: ${error.message}`);
+                    }
+                    done++;
+                    toolsProgressFill.style.width =
+                        `${Math.round(done / centersToLoad.length * 100)}%`;
+                    toolsStatus.textContent =
+                        `Leitstellen-Gebäudetabellen: ${done}/` +
+                        `${centersToLoad.length} · ${errors.length} Fehler`;
+                    await sleep(ACTION_DELAY);
+                }
+            }));
+            if (cancelled) throw new Error('Prüfung angehalten.');
+            if (errors.length) {
+                throw new Error(`${errors.length} Leitstellentabellen nicht ` +
+                    `geladen. ${errors[0]}`);
+            }
+            if (toolsAutomatic.checked) {
+                const missing = candidates.filter(building =>
+                    !hasAutomaticHiring(building) &&
+                    !result.get(Number(building.id))?.href);
+                if (missing.length) {
+                    log(`${missing.length} Automatik-Links nicht in den ` +
+                        'Leitstellentabellen enthalten; bekannte ' +
+                        'Automatik-Route wird für diese Wachen verwendet.');
+                }
+            }
+            return result;
         }
 
         function toolPlan(kind) {
@@ -5007,21 +5719,24 @@
                     throw new Error('Gültiges Soll-Personal eingeben.');
                 }
 
-                return chosen.filter(building =>
-                    Number(building.personal_count_target) !== target ||
-                    (toolsAutomatic.checked && !building.hiring_automatic)
-                ).map(building => ({
-                    id: Number(building.id),
-                    before: `${building.caption ?? building.id}: ` +
-                        `Soll ${building.personal_count_target ?? '?'}`,
-                    after: `Soll ${target}` +
-                        (toolsAutomatic.checked ? ' · Automatik an' : ''),
-                    target,
-                    automatic: toolsAutomatic.checked,
-                    needsTarget: Number(building.personal_count_target) !== target,
-                    needsAutomatic: toolsAutomatic.checked &&
-                        !building.hiring_automatic
-                }));
+                return chosen.map(building => {
+                    const currentTarget = staffCenterRows.get(
+                        Number(building.id))?.target ??
+                        Number(building.personal_count_target);
+                    return {
+                        id: Number(building.id),
+                        before: `${building.caption ?? building.id}: ` +
+                            `Soll ${Number.isFinite(currentTarget)
+                                ? currentTarget : '?'}`,
+                        after: `Soll ${target}` +
+                            (toolsAutomatic.checked ? ' · Automatik an' : ''),
+                        target,
+                        automatic: toolsAutomatic.checked,
+                        needsTarget: currentTarget !== target,
+                        needsAutomatic: toolsAutomatic.checked &&
+                            !hasAutomaticHiring(building)
+                    };
+                }).filter(item => item.needsTarget || item.needsAutomatic);
             }
 
             if (kind === 'activate' || kind === 'deactivate') {
@@ -5059,6 +5774,7 @@
 
         function clearToolPreview() {
             toolsSnapshot = null;
+            staffCenterRows = new Map();
             toolsMoveRun.disabled = true;
             toolsRenameRun.disabled = true;
             toolsStaffRun.disabled = true;
@@ -5076,12 +5792,15 @@
             });
         }
 
-        function showToolPreview(kind) {
+        async function showToolPreview(kind) {
+            if (busy) return;
             clearToolPreview();
-
             try {
-                if (busy) {
-                    throw new Error('Es läuft bereits eine Aktion.');
+                if (kind === 'staff') {
+                    toolPlan('staff');
+                    cancelled = false;
+                    setBusy(true, true);
+                    staffCenterRows = await loadSelectedStaffRows();
                 }
 
                 const plan = toolPlan(kind);
@@ -5120,12 +5839,17 @@
                     delete: toolsDeleteRun
                 })[kind].disabled = false;
             } catch (error) {
-                toolsStatus.textContent = `Fehler: ${error.message}`;
+                moduleError(toolTitles[kind], 'Vorschau', error, toolsStatus);
                 toolsPreviewList.textContent = '';
+            } finally {
+                if (kind === 'staff') {
+                    cancelled = false;
+                    setBusy(false);
+                }
             }
         }
 
-        async function toolRequest(kind, item) {
+        async function toolRequest(kind, item, staffRows) {
             if (kind === 'activate' || kind === 'deactivate') {
                 const current = await liveBuilding(item.id);
 
@@ -5189,24 +5913,18 @@
                 }
 
                 if (item.needsAutomatic && !cancelled) {
-                    const doc = await fetchPage(`/buildings/${item.id}`);
-                    const link = [...doc.querySelectorAll(
-                        'a.btn-hire[duration="automatic"], ' +
-                        'a.btn-hire[data-duration="automatic"]'
-                    )].find(node =>
-                        node.getAttribute('href')?.includes(
-                            `/buildings/${item.id}`
-                        )
-                    );
+                    const href = staffRows?.get(item.id)?.href ||
+                        `/buildings/${item.id}/hire_do/automatic`;
 
-                    const href = link?.getAttribute('href');
-
-                    if (!href) {
-                        throw new Error('Automatik-URL nicht gefunden.');
+                    const url = new URL(href, location.origin);
+                    if (url.origin !== location.origin ||
+                        url.pathname !==
+                            `/buildings/${item.id}/hire_do/automatic`) {
+                        throw new Error('Automatik-Link ungültig.');
                     }
 
                     const response = await fetch(
-                        new URL(href, location.origin).href, {
+                        url.href, {
                         credentials: 'same-origin',
                         headers: { 'X-Requested-With': 'XMLHttpRequest' }
                         }
@@ -5289,10 +6007,12 @@
                 }
             } catch (error) {
                 clearToolPreview();
-                toolsStatus.textContent = error.message;
+                moduleError(toolTitles[kind], 'Startprüfung', error,
+                    toolsStatus);
                 return;
             }
 
+            const staffRows = staffCenterRows;
             clearToolPreview();
             cancelled = false;
             setBusy(true, true);
@@ -5301,27 +6021,49 @@
             let failed = 0;
 
             try {
-                for (const item of plan) {
-                    if (cancelled) {
-                        break;
-                    }
+                log(`\n--- ${toolTitles[kind]}: ${plan.length} Wachen ---`);
+                const concurrency = kind === 'staff' ? 3 : 1;
+                const startedAt = performance.now();
+                let next = 0;
+                await Promise.all(Array.from({ length: concurrency },
+                    async () => {
+                        while (!cancelled && next < plan.length) {
+                            const index = next++;
+                            if (kind === 'staff') {
+                                const wait = startedAt +
+                                    index * ACTION_DELAY - performance.now();
+                                if (wait > 0) await sleep(wait);
+                            }
+                            if (cancelled) break;
+                            const item = plan[index];
+                            const label = buildingLabel(item.id);
+                            toolsStatus.textContent =
+                                `${toolTitles[kind]}: ${index + 1}/` +
+                                `${plan.length} gestartet · ${label}`;
+                            try {
+                                await toolRequest(kind, item, staffRows);
+                                done++;
+                                log(`OK ${toolTitles[kind]} ${label}: ` +
+                                    `${item.before} → ${item.after}`);
+                            } catch (error) {
+                                failed++;
+                                log(`FEHLER ${toolTitles[kind]} ${label}: ` +
+                                    error.message);
+                            }
+                            toolsStatus.textContent =
+                                `${toolTitles[kind]}: ` +
+                                `${done + failed}/${plan.length} · ` +
+                                `${done} erfolgreich · ${failed} Fehler · ` +
+                                label;
+                            toolsProgressFill.style.width =
+                                `${Math.round((done + failed) /
+                                    plan.length * 100)}%`;
+                            if (kind !== 'staff') await sleep(ACTION_DELAY);
+                        }
+                    }));
 
-                    try {
-                        await toolRequest(kind, item);
-                        done++;
-                    } catch (error) {
-                        failed++;
-                        log(`Wachen-Aktion ${kind}, ${item.id}: ${error.message}`);
-                    }
-
-                    toolsStatus.textContent =
-                        `${toolTitles[kind]}: ` +
-                        `${done + failed}/${plan.length} · ` +
-                        `${done} erfolgreich · ${failed} Fehler`;
-                    toolsProgressFill.style.width =
-                        `${Math.round((done + failed) / plan.length * 100)}%`;
-                    await sleep(ACTION_DELAY);
-                }
+                log(`${toolTitles[kind]}: ${done} erfolgreich, ` +
+                    `${failed} Fehler${cancelled ? ', angehalten' : ''}.`);
 
                 invalidate();
                 await loadBuildings(true);
@@ -5341,9 +6083,9 @@
                 toolsStatus.textContent += cancelled
                     ? ' · angehalten'
                     : ' · abgeschlossen';
+                finishModule(toolTitles[kind], done, failed, cancelled);
             } catch (error) {
-                log(`Wachen-Aktion abgebrochen: ${error.message}`);
-                toolsStatus.textContent = `Fehler: ${error.message}`;
+                moduleError(toolTitles[kind], 'Ablauf', error, toolsStatus);
             } finally {
                 cancelled = false;
                 setBusy(false);
@@ -5400,8 +6142,7 @@
         vehicleDeleteProgress.append(vehicleDeleteFill);
         vehicleToolsPage.append(
             panel('Fahrzeuge löschen',
-                'Nur Fahrzeuge der im Tab Gebäude ausgewählten Wachen. ' +
-                'Die Vorschau zeigt alle betroffenen Fahrzeuge.'
+                'Löscht Fahrzeuge der ausgewählten Wachen. Unwiderruflich.'
             ),
             row(
                 field('Fahrzeugtyp', vehicleDeleteType),
@@ -5499,7 +6240,8 @@
                     vehicleDeleteSnapshot = vehicleDeleteSignature(plan);
                 }
             } catch (error) {
-                vehicleDeleteStatus.textContent = `Fehler: ${error.message}`;
+                moduleError('Fahrzeuge löschen', 'Vorschau', error,
+                    vehicleDeleteStatus);
             } finally {
                 setBusy(false);
             }
@@ -5520,7 +6262,8 @@
                 }
             } catch (error) {
                 clearVehicleDeletePreview();
-                vehicleDeleteStatus.textContent = error.message;
+                moduleError('Fahrzeuge löschen', 'Startprüfung', error,
+                    vehicleDeleteStatus);
                 return;
             }
 
@@ -5588,7 +6331,8 @@
                         success++;
                     } catch (error) {
                         errors++;
-                        log(`Fahrzeug ${item.id} nicht gelöscht: ${error.message}`);
+                        log(`FEHLER Fahrzeuge löschen · ${item.name} ` +
+                            `(${item.id}): ${error.message}`);
                     }
 
                     vehicleDeleteStatus.textContent =
@@ -5604,8 +6348,10 @@
                 vehicleDeleteStatus.textContent += cancelled
                     ? ' · angehalten'
                     : ' · abgeschlossen';
+                finishModule('Fahrzeuge löschen', success, errors, cancelled);
             } catch (error) {
-                vehicleDeleteStatus.textContent = `Fehler: ${error.message}`;
+                moduleError('Fahrzeuge löschen', 'Ablauf', error,
+                    vehicleDeleteStatus);
             } finally {
                 cancelled = false;
                 setBusy(false);
@@ -5641,10 +6387,9 @@
         vehicleStatusRun.disabled = true;
         vehicleStatusProgress.append(vehicleStatusFill);
         vehicleToolsPage.append(
-            panel('Fahrzeugstatus 2 / 6',
-                'Nur Fahrzeuge der ausgewählten Wachen mit bekanntem ' +
-                'Status. Beim Setzen auf 6 können pro Wache Fahrzeuge ' +
-                'in Status 2 bleiben.'
+            panel('Fahrzeugstatus 2/6',
+                'Setzt Status 2 oder 6. Bei Status 6 können pro Wache ' +
+                'Fahrzeuge in Status 2 bleiben.'
             ),
             row(
                 field('Fahrzeugtyp', vehicleStatusType),
@@ -5756,7 +6501,8 @@
                     vehicleStatusSnapshot = vehicleStatusSignature(plan);
                 }
             } catch (error) {
-                vehicleStatusText.textContent = `Fehler: ${error.message}`;
+                moduleError('Fahrzeugstatus', 'Vorschau', error,
+                    vehicleStatusText);
                 vehicleStatusList.textContent = '';
             } finally {
                 setBusy(false);
@@ -5778,7 +6524,8 @@
                 }
             } catch (error) {
                 clearVehicleStatusPreview();
-                vehicleStatusText.textContent = error.message;
+                moduleError('Fahrzeugstatus', 'Startprüfung', error,
+                    vehicleStatusText);
                 return;
             }
 
@@ -5813,7 +6560,8 @@
                         success++;
                     } catch (error) {
                         errors++;
-                        log(`Fahrzeug ${item.id}: ${error.message}`);
+                        log(`FEHLER Fahrzeugstatus · ${item.name} ` +
+                            `(${item.id}): ${error.message}`);
                     }
 
                     vehicleStatusText.textContent =
@@ -5828,6 +6576,10 @@
                 vehicleStatusText.textContent += cancelled
                     ? ' · angehalten'
                     : ' · abgeschlossen';
+                finishModule('Fahrzeugstatus', success, errors, cancelled);
+            } catch (error) {
+                moduleError('Fahrzeugstatus', 'Ablauf', error,
+                    vehicleStatusText);
             } finally {
                 cancelled = false;
                 setBusy(false);
@@ -5846,7 +6598,7 @@
         const trailerPage = pages.get('trailers');
         const trailerType = select([['', 'Anhänger-Typ wählen']]);
         const towType = select([['', 'Zugfahrzeug-Typ wählen']]);
-        const trailerPreview = button('Zuweisung prüfen');
+        const trailerPreview = button('Vorschau');
         const trailerRun = button('Anhänger zuweisen', 'primary');
         const trailerStatus = el('p', '', 'Noch keine Prüfung.');
         const trailerList = el('pre', 'aio-log');
@@ -5868,9 +6620,7 @@
         trailerProgress.append(trailerFill);
         trailerPage.append(
             panel('Anhänger zuweisen',
-                'Ausgewählte Wachen prüfen. Bereits korrekt fest zugewiesene ' +
-                'Anhänger bleiben unverändert; Zugfahrzeuge werden nur ' +
-                'einmal vergeben.'
+                'Feste Zugfahrzeuge zuweisen. Korrekte Zuweisungen bleiben.'
             ),
             row(
                 field('Anhänger-Typ', trailerType),
@@ -6099,7 +6849,8 @@
                     trailerSnapshot = trailerSignature(result);
                 }
             } catch (error) {
-                trailerStatus.textContent = `Fehler: ${error.message}`;
+                moduleError('Anhänger zuweisen', 'Vorschau', error,
+                    trailerStatus);
             } finally {
                 cancelled = false;
                 setBusy(false);
@@ -6168,7 +6919,8 @@
                         success++;
                     } catch (error) {
                         errors++;
-                        log(`Anhänger ${item.id}: ${error.message}`);
+                        log(`FEHLER Anhänger zuweisen · ${item.name} ` +
+                            `(${item.id}): ${error.message}`);
                     }
 
                     trailerStatus.textContent =
@@ -6182,8 +6934,10 @@
                 trailerStatus.textContent += cancelled
                     ? ' · angehalten'
                     : ' · abgeschlossen';
+                finishModule('Anhänger zuweisen', success, errors, cancelled);
             } catch (error) {
-                trailerStatus.textContent = `Fehler: ${error.message}`;
+                moduleError('Anhänger zuweisen', 'Ablauf', error,
+                    trailerStatus);
             } finally {
                 cancelled = false;
                 setBusy(false);
@@ -6225,25 +6979,45 @@
         const recruitExcludeSources = input(
             'text', 'Quellwachen-IDs, mit Komma getrennt'
         );
-        const recruitPreview = button('Personalbedarf prüfen');
-        const recruitRun = button('Personal übernehmen', 'primary');
-        const recruitStatus = el('p', '', 'Noch keine Prüfung.');
+        const recruitEnabled = input('checkbox');
+        recruitEnabled.checked = false;
+        const recruitStatus = el('p', '',
+            'Nur Wachen unterhalb der Zielzahl werden eingeplant.');
         const recruitList = el('pre', 'aio-log');
-        const recruitProgress = el('div', 'aio-preview-progress');
-        const recruitFill = el('div', 'aio-preview-fill');
-        let recruitSnapshot = null;
+        const recruitPreview = button('Vorschau');
+        const recruitRun = button('Starten', 'primary');
+        const recruitAdd = button('Zum Gesamtlauf');
+        recruitRun.disabled = true;
+        recruitPreview.onclick = async () => {
+            previewScope = new Set(['recruit']);
+            await previewButton.onclick();
+            recruitRun.disabled = !prepared || preparedScope !== 'recruit';
+            recruitStatus.textContent = preparedScope === 'recruit'
+                ? planText.textContent
+                : 'Vorschau fehlgeschlagen. Protokoll prüfen.';
+            startButton.disabled = true;
+        };
+        recruitRun.onclick = async () => {
+            if (!prepared || preparedScope !== 'recruit') return;
+            await startButton.onclick();
+        };
+        recruitAdd.onclick = () => {
+            recruitEnabled.checked = !recruitEnabled.checked;
+            recruitAdd.textContent = recruitEnabled.checked
+                ? 'Aus Gesamtlauf entfernen' : 'Zum Gesamtlauf';
+            updateQueuedModules();
+        };
 
         recruitTarget.value = '36';
         recruitPoliceReserve.value = '36';
         recruitBepoReserve.value = '244';
-        recruitRun.disabled = true;
         recruitEducation.disabled = true;
-        recruitProgress.append(recruitFill);
         recruitersPage.append(
             panel('Personal auf Polizei- oder BePo-Wachen verschieben',
                 'Ausgewählte Wachen werden bis zur Zielzahl aufgefüllt. ' +
                 'Quellen sind Polizei- und BePo-Wachen; deren Reserve ' +
-                'wird vor jeder Übernahme live geprüft.'
+                'wird vor jeder Übernahme live geprüft. ' +
+                'Nur Wachen unterhalb der Zielzahl werden eingeplant.'
             ),
             row(
                 field('Zielwachen', recruitType),
@@ -6257,9 +7031,8 @@
                 field('Quell-Leitstellen', recruitSourceScope),
                 field('Quellwachen ausschließen', recruitExcludeSources)
             ),
-            row(recruitPreview, recruitRun),
+            row(recruitPreview, recruitRun, recruitAdd),
             recruitStatus,
-            recruitProgress,
             recruitList
         );
 
@@ -6286,8 +7059,8 @@
         }
 
         function clearRecruitPreview() {
-            recruitSnapshot = null;
-            recruitRun.disabled = true;
+            invalidate();
+            recruitList.textContent = '';
         }
 
         function recruitConfig() {
@@ -6368,7 +7141,9 @@
 
             if (!chosen.length) {
                 throw new Error(
-                    'Im Tab Gebäude passende Polizei- oder BePo-Wachen wählen.'
+                    `${recruitType.selectedOptions[0]?.textContent ??
+                        'Zielwachen'} eingestellt, aber keine passende ` +
+                    'Wache im Tab Gebäude ausgewählt.'
                 );
             }
 
@@ -6399,61 +7174,49 @@
             clearRecruitPreview();
         };
 
-        recruitPreview.onclick = async () => {
-            if (busy) {
-                return;
+        function prepareRecruitment() {
+            const config = recruitConfig();
+            const selectedTargets = recruitTargets(config);
+            const targets = config.mode === 'untrained'
+                ? selectedTargets.filter(item => {
+                    const current = item.personal_count;
+                    return current == null ||
+                        !Number.isFinite(Number(current)) ||
+                        Number(current) < config.target;
+                })
+                : selectedTargets;
+            const alreadyComplete = selectedTargets.length - targets.length;
+            recruitList.textContent = targets.slice(0, 100)
+                .map(item => `${item.id}: ${item.caption} · ` +
+                    `${item.personal_count ?? '?'} vorhanden`)
+                .join('\n');
+            recruitStatus.textContent =
+                `${targets.length} Zielwachen offen · ${alreadyComplete} ` +
+                'bereits bei Soll laut Gebäude-API. Offene Wachen werden ' +
+                'beim Start live geprüft.';
+            return {
+                config,
+                targets,
+                alreadyComplete,
+                selectedTargetIds: selectedTargets.map(item => Number(item.id)),
+                signature: recruitSignature(config, selectedTargets)
+            };
+        }
+
+        async function runRecruitment(recruitment, onError) {
+            const { config, targets } = recruitment;
+            if (recruitSignature(recruitConfig(), recruitTargets(config)) !==
+                recruitment.signature) {
+                throw new Error('Personalauswahl geändert – neue Vorschau erstellen.');
+            }
+            if (!csrf()) {
+                throw new Error('CSRF-Token fehlt.');
             }
 
-            clearRecruitPreview();
-
-            try {
-                const config = recruitConfig();
-                const targets = recruitTargets(config);
-                recruitList.textContent = targets.slice(0, 100)
-                    .map(item =>
-                        `${item.id}: ${item.caption} · ` +
-                        `${item.personal_count ?? '?'} vorhanden`
-                    ).join('\n');
-                recruitStatus.textContent =
-                    `${targets.length} Zielwachen. Live-Personal wird ` +
-                    'beim Start geprüft.';
-                recruitSnapshot = recruitSignature(config, targets);
-                recruitRun.disabled = false;
-            } catch (error) {
-                recruitStatus.textContent = `Fehler: ${error.message}`;
-            }
-        };
-
-        recruitRun.onclick = async () => {
-            if (busy || !recruitSnapshot) {
-                return;
-            }
-
-            let config;
-            let targets;
-
-            try {
-                config = recruitConfig();
-                targets = recruitTargets(config);
-
-                if (!csrf()) {
-                    throw new Error('CSRF-Token fehlt.');
-                }
-
-                if (recruitSignature(config, targets) !== recruitSnapshot) {
-                    throw new Error('Auswahl geändert – neue Vorschau erstellen.');
-                }
-            } catch (error) {
-                clearRecruitPreview();
-                recruitStatus.textContent = `Fehler: ${error.message}`;
-                return;
-            }
-
-            clearRecruitPreview();
-            cancelled = false;
-            setBusy(true, true);
-            recruitFill.style.width = '0%';
-            const targetIds = new Set(targets.map(item => Number(item.id)));
+            beginPhase('recruit', targets.length);
+            log(`\n--- Polizei-/BePo-Personal: ${targets.length} Wachen ---`);
+            // Auch bereits fertige Zielwachen bleiben als Quellen gesperrt.
+            const targetIds = new Set(recruitment.selectedTargetIds);
             const excludedSources = new Set(config.excludedSources);
             const sources = buildings
                 .filter(item => [6, 11].includes(
@@ -6496,6 +7259,9 @@
                     }
 
                     const target = targets[index];
+                    let failed = false;
+                    setPhase(`Polizei-/BePo-Personal: ${index + 1}/` +
+                        `${targets.length} · ${buildingLabel(target.id)}`);
 
                     try {
                         const targetDoc = await recruitPersonnelDoc(target.id);
@@ -6548,7 +7314,8 @@
                                 source.available -= ids.length;
                                 reservations.push({ source, pool, ids });
                             } catch (error) {
-                                log(`Quelle ${source.id}: ${error.message}`);
+                                log(`FEHLER Personalverschiebung · Quelle ` +
+                                    `${buildingLabel(source.id)}: ${error.message}`);
                                 source.available = 0;
                             }
                         }
@@ -6605,30 +7372,35 @@
                             ` / ${config.target}`);
                     } catch (error) {
                         errors++;
-                        log(`Ziel ${target.id}: ${error.message}`);
+                        failed = true;
+                        onError(`Personalübernahme · ${buildingLabel(target.id)}: ` +
+                            error.message);
+                        log(`FEHLER Personalverschiebung · Ziel ` +
+                            `${buildingLabel(target.id)}: ${error.message}`);
                     }
 
                     recruitStatus.textContent =
                         `${index + 1}/${targets.length} Wachen · ` +
                         `${moved} Personen übernommen · ${errors} Fehler`;
-                    recruitFill.style.width =
-                        `${Math.round((index + 1) / targets.length * 100)}%`;
+                    updatePhase('recruit', index + 1,
+                        buildingLabel(target.id), failed);
                     await sleep(ACTION_DELAY);
                 }
 
                 recruitStatus.textContent += cancelled
                     ? ' · angehalten'
                     : ' · abgeschlossen';
-                invalidate();
+                finishPhase('recruit', cancelled);
                 await loadBuildings(true);
                 drawStations();
             } catch (error) {
-                recruitStatus.textContent = `Fehler: ${error.message}`;
-            } finally {
-                cancelled = false;
-                setBusy(false);
+                recruitStatus.textContent =
+                    `Fehler Personalverschiebung · Ablauf: ${error.message}`;
+                finishPhase('recruit', cancelled);
+                throw error;
             }
-        };
+            return errors;
+        }
 
         recruitersPage.addEventListener('input', clearRecruitPreview);
         recruitersPage.addEventListener('change', clearRecruitPreview);
@@ -6651,7 +7423,7 @@
             .map(value => [String(value), `${value} %`]);
         const shareHospitalPercent = select(sharePercentOptions);
         const shareCellPercent = select(sharePercentOptions);
-        const sharePreview = button('Freigaben prüfen');
+        const sharePreview = button('Vorschau');
         const shareRun = button('Freigaben anwenden', 'primary');
         const shareStatus = el('p', '', 'Noch keine Prüfung.');
         const shareList = el('pre', 'aio-log');
@@ -6665,9 +7437,8 @@
         shareProgress.append(shareFill);
         sharingPage.append(
             panel('Im Verband freigeben',
-                'Liest die Erweiterungsliste der gewählten Leitstelle. ' +
-                'Krankenhausbetten und Zellen können einzeln ein- oder ' +
-                'ausgeschlossen werden.'
+                'Krankenhausbetten und Zellen der Leitstelle freigeben ' +
+                'oder Freigabe beenden.'
             ),
             row(
                 field('Leitstelle', shareCenter),
@@ -6869,7 +7640,7 @@
                     shareSnapshot = JSON.stringify({ config, targets });
                 }
             } catch (error) {
-                shareStatus.textContent = `Fehler: ${error.message}`;
+                moduleError('Freigaben', 'Vorschau', error, shareStatus);
                 shareList.textContent = '';
             } finally {
                 cancelled = false;
@@ -6889,14 +7660,16 @@
                 currentConfig = shareConfig();
             } catch (error) {
                 clearSharePreview();
-                shareStatus.textContent = `Fehler: ${error.message}`;
+                moduleError('Freigaben', 'Startprüfung', error, shareStatus);
                 return;
             }
 
             if (JSON.stringify(currentConfig) !==
                 JSON.stringify(snapshot.config)) {
                 clearSharePreview();
-                shareStatus.textContent = 'Auswahl geändert – erneut prüfen.';
+                shareStatus.textContent =
+                    'Freigaben · Startprüfung: Auswahl geändert – ' +
+                    'Vorschau erneut erstellen.';
                 return;
             }
 
@@ -6940,7 +7713,8 @@
                         success++;
                     } catch (error) {
                         errors++;
-                        log(`Freigabe ${item.id}: ${error.message}`);
+                        log(`FEHLER Freigaben · Gebäude ${item.id} ` +
+                            `(${item.type}): ${error.message}`);
                     }
 
                     shareStatus.textContent =
@@ -6955,6 +7729,9 @@
                 shareStatus.textContent += cancelled
                     ? ' · angehalten'
                     : ' · abgeschlossen';
+                finishModule('Freigaben', success, errors, cancelled);
+            } catch (error) {
+                moduleError('Freigaben', 'Ablauf', error, shareStatus);
             } finally {
                 cancelled = false;
                 setBusy(false);
@@ -6962,6 +7739,396 @@
         };
 
         sharingPage.addEventListener('change', clearSharePreview);
+
+        // Alle eigenständigen Aktionen nutzen für Einzel- und Gesamtlauf
+        // dieselbe geprüfte Vorschau und dieselben Ausführungsfunktionen.
+        function registerManualModule(id, title, preview, run, snapshot, count) {
+            const add = button('Zum Gesamtlauf');
+            run.after(add);
+            const module = { id, title, preview, run, snapshot, count };
+            manualModules.set(id, module);
+            add.onclick = () => {
+                if (busy || orchestrating) return;
+                if (queuedManualModules.has(id)) queuedManualModules.delete(id);
+                else queuedManualModules.add(id);
+                add.textContent = queuedManualModules.has(id)
+                    ? 'Aus Gesamtlauf entfernen' : 'Zum Gesamtlauf';
+                updateQueuedModules();
+            };
+        }
+
+        for (const [kind, title, preview, run] of [
+            ['move', 'Wachen verschieben', toolsMovePreview, toolsMoveRun],
+            ['rename', 'Wachen umbenennen', toolsRenamePreview, toolsRenameRun],
+            ['staff', 'Wachenpersonal setzen', toolsStaffPreview, toolsStaffRun],
+            ['activate', 'Wachen aktivieren', toolsActivatePreview, toolsActivateRun],
+            ['deactivate', 'Wachen deaktivieren', toolsDeactivatePreview,
+                toolsDeactivateRun],
+            ['delete', 'Wachen löschen', toolsDeletePreview, toolsDeleteRun]
+        ]) {
+            registerManualModule(`tool:${kind}`, title, preview, run,
+                () => toolsSnapshot?.startsWith(`{"kind":"${kind}"`)
+                    ? JSON.parse(toolsSnapshot) : null,
+                snapshot => snapshot?.plan.length ?? 0);
+        }
+        registerManualModule('vehicleDelete', 'Fahrzeuge löschen',
+            vehicleDeletePreview, vehicleDeleteRun,
+            () => vehicleDeleteSnapshot && JSON.parse(vehicleDeleteSnapshot),
+            snapshot => snapshot?.plan.length ?? 0);
+        registerManualModule('vehicleStatus', 'Fahrzeugstatus',
+            vehicleStatusPreview, vehicleStatusRun,
+            () => vehicleStatusSnapshot && JSON.parse(vehicleStatusSnapshot),
+            snapshot => snapshot?.plan.length ?? 0);
+        registerManualModule('trailer', 'Anhänger zuweisen',
+            trailerPreview, trailerRun,
+            () => trailerSnapshot && JSON.parse(trailerSnapshot),
+            snapshot => snapshot?.result.plan.length ?? 0);
+        registerManualModule('sharing', 'Freigaben', sharePreview, shareRun,
+            () => shareSnapshot && JSON.parse(shareSnapshot),
+            snapshot => snapshot?.targets.length ?? 0);
+        registerManualModule('quickSettings', 'Leitstellen-Einstellungen',
+            quickPreview, quickSaveAll,
+            () => quickSnapshot && JSON.parse(quickSnapshot),
+            snapshot => snapshot?.plan.length ?? 0);
+
+        const manualOrder = [
+            'quickSettings', 'sharing', 'tool:move', 'tool:rename', 'tool:staff',
+            'tool:activate', 'tool:deactivate', 'vehicleStatus', 'trailer',
+            'vehicleDelete', 'tool:delete'
+        ];
+
+        function manualStatus(id) {
+            return id === 'quickSettings' ? quickStatus
+                : id.startsWith('tool:') ? toolsStatus
+                : id === 'vehicleDelete' ? vehicleDeleteStatus
+                : id === 'vehicleStatus' ? vehicleStatusText
+                : id === 'trailer' ? trailerStatus : shareStatus;
+        }
+
+        function manualProgressFill(id) {
+            return id === 'quickSettings' ? quickFill
+                : id.startsWith('tool:') ? toolsProgressFill
+                : id === 'vehicleDelete' ? vehicleDeleteFill
+                : id === 'vehicleStatus' ? vehicleStatusFill
+                : id === 'trailer' ? trailerFill : shareFill;
+        }
+
+        function durationText(seconds) {
+            const value = Math.max(0, Math.round(seconds));
+            const hours = Math.floor(value / 3600);
+            const minutes = Math.floor(value % 3600 / 60);
+            const rest = value % 60;
+            return hours ? `${hours} h ${minutes} min`
+                : minutes ? `${minutes} min ${rest} s` : `${rest} s`;
+        }
+
+        function totalSettingsSignature() {
+            const controls = [
+                toolsTargetCenter, toolsName, toolsStart, toolsDigits,
+                toolsStaffTarget, toolsAutomatic, toolsDeleteStart,
+                toolsDeleteEvery, vehicleDeleteType, vehicleKeep,
+                vehicleEveryStation, vehicleStatusType, vehicleStatusTarget,
+                vehicleStatusKeep, trailerType, towType, recruitType,
+                recruitMode, recruitEducation, recruitTarget,
+                recruitPoliceReserve, recruitBepoReserve,
+                recruitSourceScope, recruitExcludeSources, shareCenter,
+                shareMode, shareHospitals, shareCells,
+                shareHospitalPercent, shareCellPercent
+            ];
+            return JSON.stringify({
+                core: [...queuedCorePhases].sort(),
+                recruit: recruitEnabled.checked,
+                manual: [...queuedManualModules].sort(),
+                template: queuedCorePhases.size ? readTemplate() : null,
+                controls: controls.map(node => node.type === 'checkbox'
+                    ? node.checked : node.value),
+                quick: queuedManualModules.has('quickSettings')
+                    ? quickChanges() : null
+            });
+        }
+
+        function checkTotalConflicts(manualIds, coreIds) {
+            const has = id => manualIds.includes(id);
+            if (has('tool:activate') && has('tool:deactivate')) {
+                throw new Error('Wachen aktivieren und deaktivieren können ' +
+                    'nicht im selben Gesamtlauf stehen.');
+            }
+            if (has('tool:move') && (coreIds.size || recruitEnabled.checked ||
+                manualIds.some(id => !['tool:move', 'quickSettings',
+                    'sharing'].includes(id)))) {
+                throw new Error('Wachen verschieben bitte getrennt von ' +
+                    'Wachen-/Fahrzeugaktionen ausführen: Die ' +
+                    'Leitstellen-Zuordnung ändert sich.');
+            }
+            if (coreIds.has('state') &&
+                (has('tool:activate') || has('tool:deactivate'))) {
+                throw new Error('Gebäudestatus nicht zugleich über Vorlage ' +
+                    'und Wachen-Aktion ändern.');
+            }
+            if (has('tool:delete') &&
+                (manualIds.length > 1 || coreIds.size || recruitEnabled.checked)) {
+                throw new Error('Wachen löschen muss aus Sicherheitsgründen ' +
+                    'allein im Gesamtlauf stehen.');
+            }
+            if (has('vehicleDelete') && (has('vehicleStatus') || has('trailer') ||
+                ['vehicle', 'max', 'crew'].some(id => coreIds.has(id)))) {
+                throw new Error('Fahrzeuge löschen nicht mit Kauf, Personal, ' +
+                    'Fahrzeugstatus oder Anhänger-Zuweisung kombinieren.');
+            }
+        }
+
+        const previewCore = previewButton.onclick;
+        const runCore = startButton.onclick;
+        const stopCurrent = stopButton.onclick;
+
+        previewButton.textContent = 'Gesamtvorschau';
+        startButton.textContent = 'Gesamtlauf starten';
+        stopButton.onclick = () => {
+            overallStopRequested = true;
+            stopCurrent();
+        };
+
+        previewButton.onclick = async () => {
+            if (previewScope) return previewCore();
+            if (busy || orchestrating) return;
+            overallStopRequested = false;
+            totalPlan = null;
+            const manualIds = manualOrder.filter(id => queuedManualModules.has(id));
+            const coreIds = new Set(queuedCorePhases);
+            const hasCore = coreIds.size || recruitEnabled.checked;
+            try {
+                checkTotalConflicts(manualIds, coreIds);
+                if (!hasCore && !manualIds.length) {
+                    throw new Error('Erst ein Modul über „Zum Gesamtlauf“ hinzufügen.');
+                }
+                let coreSnapshot = null;
+                if (hasCore) {
+                    await previewCore();
+                    coreSnapshot = prepared;
+                    if (!coreSnapshot) throw new Error(
+                        'Kauf-/Personalvorschau fehlgeschlagen. Protokoll prüfen.');
+                } else {
+                    invalidate();
+                    clearLog();
+                    showPhaseCards([]);
+                }
+                const manual = [];
+                for (const id of manualIds) {
+                    if (overallStopRequested) {
+                        throw new Error('Vorschau angehalten.');
+                    }
+                    const module = manualModules.get(id);
+                    await module.preview.onclick();
+                    if (overallStopRequested) {
+                        throw new Error('Vorschau angehalten.');
+                    }
+                    const snapshot = module.snapshot();
+                    const count = module.count(snapshot);
+                    if (!snapshot && (/^Fehler\b/i.test(
+                        manualStatus(id).textContent.trim()) ||
+                        (id === 'quickSettings' && !/^0 Änderungen/.test(
+                            quickStatus.textContent.trim())))) {
+                        throw new Error(`${module.title}: Vorschau fehlgeschlagen. ` +
+                            'Modulmeldung prüfen.');
+                    }
+                    manual.push({ id, title: module.title, count });
+                    log(`${module.title}: ${fmt(count)} offene Aufgaben.`);
+                }
+                totalPlan = {
+                    createdAt: Date.now(), coreSnapshot, manual,
+                    settings: totalSettingsSignature(),
+                    selection: JSON.stringify({
+                        centers: [...selectedCenters].sort((a, b) => a - b),
+                        buildings: [...selectedBuildings].sort((a, b) => a - b)
+                    })
+                };
+                const coreCount = coreSnapshot?.phaseIds.reduce((sum, id) =>
+                    sum + (progressCards[id]?.total ?? 0), 0) ?? 0;
+                const manualCount = manual.reduce((sum, item) =>
+                    sum + item.count, 0);
+                totalPlan.taskTotal = coreCount + manualCount;
+                totalProgressBar.hidden = totalPlan.taskTotal === 0;
+                totalProgressFill.style.width = '0%';
+                totalProgressText.textContent = totalPlan.taskTotal
+                    ? `0 / ${fmt(totalPlan.taskTotal)} Aufgaben` : '';
+                planText.textContent = `Gesamtvorschau: ${fmt(coreCount + manualCount)} ` +
+                    `offene Aufgaben in ${fmt((coreSnapshot?.phaseIds.length ?? 0) +
+                        manual.filter(item => item.count).length)} Modulen.`;
+                startButton.disabled = coreCount + manualCount === 0;
+                showTab('run');
+            } catch (error) {
+                totalPlan = null;
+                startButton.disabled = true;
+                totalProgressBar.hidden = true;
+                totalProgressText.textContent = '';
+                moduleError('Gesamtvorschau', 'Planung', error, planText);
+            }
+        };
+
+        startButton.onclick = async () => {
+            if (preparedScope && preparedScope !== 'total') return runCore();
+            if (busy || orchestrating || !totalPlan) return;
+            const plan = totalPlan;
+            const currentSelection = JSON.stringify({
+                centers: [...selectedCenters].sort((a, b) => a - b),
+                buildings: [...selectedBuildings].sort((a, b) => a - b)
+            });
+            let currentSettings;
+            try {
+                currentSettings = totalSettingsSignature();
+            } catch (error) {
+                currentSettings = null;
+            }
+            if (Date.now() - plan.createdAt > PLAN_MAX_AGE ||
+                currentSelection !== plan.selection ||
+                currentSettings !== plan.settings) {
+                invalidate();
+                moduleError('Gesamtlauf', 'Startprüfung',
+                    new Error('Vorschau veraltet oder Einstellungen geändert. ' +
+                        'Bitte Gesamtvorschau neu erstellen.'), planText);
+                return;
+            }
+            const parts = [
+                ...(plan.coreSnapshot?.phaseIds.map(id =>
+                    PHASES.find(phase => phase.id === id)?.title) ?? []),
+                ...plan.manual.filter(item => item.count).map(item => item.title)
+            ].filter(Boolean);
+            if (!window.confirm(`${parts.length} Module starten?\n\n` +
+                parts.join('\n'))) return;
+            orchestrating = true;
+            overallStopRequested = false;
+            suppressCompletion = true;
+            startButton.disabled = true;
+            let done = 0;
+            let errors = 0;
+            const results = [];
+            let activeProgress = null;
+            let aborted = false;
+            const startedAt = performance.now();
+            const updateTotalProgress = () => {
+                let processed = done + errors;
+                if (activeProgress?.kind === 'core') {
+                    processed += plan.coreSnapshot.phaseIds.reduce((sum, id) =>
+                        sum + (progressCards[id]?.done ?? 0), 0);
+                } else if (activeProgress?.kind === 'manual') {
+                    const width = parseFloat(
+                        manualProgressFill(activeProgress.id).style.width) || 0;
+                    processed += Math.round(activeProgress.count *
+                        Math.min(100, width) / 100);
+                }
+                processed = Math.min(plan.taskTotal, processed);
+                totalProgressFill.style.width = plan.taskTotal
+                    ? `${Math.round(processed / plan.taskTotal * 100)}%` : '0%';
+                const elapsed = (performance.now() - startedAt) / 1000;
+                const remaining = processed > 0 && processed < plan.taskTotal
+                    ? ` · Restzeit ca. ${durationText(
+                        elapsed / processed * (plan.taskTotal - processed))}`
+                    : '';
+                totalProgressText.textContent = `${fmt(processed)} / ` +
+                    `${fmt(plan.taskTotal)} Aufgaben${remaining}`;
+            };
+            const progressTimer = setInterval(updateTotalProgress, 500);
+            try {
+                if (plan.coreSnapshot?.phaseIds.length) {
+                    activeProgress = { kind: 'core' };
+                    prepared = plan.coreSnapshot;
+                    preparedScope = 'total';
+                    suppressCoreConfirm = true;
+                    try {
+                        await runCore();
+                    } finally {
+                        suppressCoreConfirm = false;
+                    }
+                    done += lastCoreResult?.done ?? 0;
+                    errors += lastCoreResult?.errors ?? 0;
+                    activeProgress = null;
+                    updateTotalProgress();
+                    results.push({
+                        title: 'Kauf-/Personalphasen',
+                        done: lastCoreResult?.done ?? 0,
+                        errors: lastCoreResult?.errors ?? 0
+                    });
+                    if (lastCoreResult?.stopped) overallStopRequested = true;
+                    if (lastCoreResult?.fatal) {
+                        throw new Error('Kauf-/Personalphasen fehlgeschlagen. ' +
+                            'Weitere Module nicht gestartet.');
+                    }
+                }
+                for (const item of plan.manual) {
+                    if (overallStopRequested) break;
+                    if (!item.count) continue;
+                    const module = manualModules.get(item.id);
+                    await module.preview.onclick();
+                    const fresh = module.snapshot();
+                    if (!fresh) {
+                        log(`FEHLER ${module.title}: Vorschau vor Start ` +
+                            'nicht mehr verfügbar. Modul übersprungen.');
+                        errors++;
+                        results.push({ title: module.title,
+                            done: 0, errors: 1 });
+                        continue;
+                    }
+                    lastModuleResults.delete(module.title);
+                    if (item.id === 'quickSettings') suppressCoreConfirm = true;
+                    activeProgress = {
+                        kind: 'manual', id: item.id,
+                        count: module.count(fresh)
+                    };
+                    try {
+                        await module.run.onclick();
+                    } finally {
+                        suppressCoreConfirm = false;
+                    }
+                    activeProgress = null;
+                    const result = lastModuleResults.get(module.title);
+                    if (!result) {
+                        errors++;
+                        log(`FEHLER ${module.title}: Ablauf nicht abgeschlossen.`);
+                        results.push({ title: module.title,
+                            done: 0, errors: 1 });
+                        continue;
+                    }
+                    done += result.done;
+                    errors += result.errors;
+                    updateTotalProgress();
+                    results.push({ title: module.title,
+                        done: result.done, errors: result.errors });
+                    if (result.stopped) {
+                        overallStopRequested = true;
+                    }
+                }
+                planText.textContent = overallStopRequested ? 'Angehalten'
+                    : errors ? 'Abgeschlossen mit Fehlern' : 'Abgeschlossen';
+            } catch (error) {
+                aborted = true;
+                errors++;
+                moduleError('Gesamtlauf', 'Ausführung', error, planText);
+            } finally {
+                clearInterval(progressTimer);
+                activeProgress = null;
+                if (!overallStopRequested && !aborted) {
+                    totalProgressFill.style.width = '100%';
+                    totalProgressText.textContent = `${fmt(plan.taskTotal)} / ` +
+                        `${fmt(plan.taskTotal)} Aufgaben · fertig`;
+                } else {
+                    updateTotalProgress();
+                }
+                log('\n--- Gesamtlauf: Ergebnis ---');
+                for (const result of results) {
+                    log(`${result.title}: ${fmt(result.done)} erfolgreich, ` +
+                        `${fmt(result.errors)} Fehler`);
+                }
+                log(`Module: ${fmt(results.length)}`);
+                log(`Erfolgreich: ${fmt(done)}`);
+                log(`Fehler: ${fmt(errors)}`);
+                if (overallStopRequested) log('Gesamtlauf angehalten.');
+                suppressCompletion = false;
+                orchestrating = false;
+                totalPlan = null;
+                startButton.disabled = true;
+                showCompletion('Gesamtlauf', done, errors, overallStopRequested);
+            }
+        };
 
         // =================================================
         // MANUELLE API-AKTUALISIERUNG
@@ -6971,6 +8138,20 @@
             if (busy) {
                 return;
             }
+
+            const scope = {
+                all: 'Gebäude vollständig und Fahrzeuge',
+                buildings: 'Gebäude vollständig',
+                vehicles: 'Fahrzeuge'
+            }[mode] ?? mode;
+
+            const extensionSelection = [...extensionList.children]
+                .filter(node => node.dataset.type != null)
+                .map(node => ({
+                    type: Number(node.dataset.type),
+                    buy: node.querySelector('input[type="checkbox"]').checked,
+                    enabled: stateFrom(node.querySelector('select'))
+                }));
 
             invalidate();
             setBusy(true);
@@ -6996,8 +8177,9 @@
                     await loadBuildings(true);
 
                     drawCenters();
+                    drawQuickSettings();
                     drawStations();
-                    drawExtensions();
+                    drawExtensions(extensionSelection);
                 }
 
                 if (
@@ -7012,16 +8194,11 @@
                 );
 
                 log(
-                    `Manuelle Aktualisierung: ${mode}`
+                    `API-Aktualisierung abgeschlossen: ${scope}`
                 );
             } catch (error) {
-                log(
-                    `FEHLER API: ${error.message}`
-                );
-
-                setStatus(
-                    'API-Aktualisierung fehlgeschlagen'
-                );
+                moduleError('API-Aktualisierung', scope, error);
+                setStatus(`API-Aktualisierung fehlgeschlagen · ${scope}`);
             } finally {
                 setBusy(false);
             }
@@ -7038,7 +8215,7 @@
 
         for (const [pageId, pageNode] of pages) {
             if (['buildingTools', 'vehicleTools', 'trailers',
-                'recruiters', 'sharing'].includes(pageId)) {
+                'recruiters', 'sharing', 'quickSettings'].includes(pageId)) {
                 continue;
             }
 
@@ -7048,9 +8225,7 @@
                     if (
                         event.target !== centerSearch &&
                         event.target !== stationSearch &&
-                        event.target !== quickCenter &&
-                        event.target !== quickDisabled &&
-                        event.target !== quickOwnMissions
+                        event.target !== quickSearch
                     ) {
                         invalidate();
                     }
@@ -7059,7 +8234,7 @@
 
             pageNode.addEventListener(
                 'change', event => {
-                    if (![quickCenter, quickDisabled, quickOwnMissions]
+                    if (![quickSearch]
                         .includes(event.target)) {
                         invalidate();
                         drawSummary();
@@ -7069,6 +8244,56 @@
         }
 
         // =================================================
+        // Restzeit für Vorschau und eigenständige Modul-Fortschrittsbalken.
+        // Die Kernphasen haben zusätzlich ihre eigene Zeitberechnung.
+        for (const bar of root.querySelectorAll('.aio-preview-progress')) {
+            const fill = bar.querySelector('.aio-preview-fill');
+            const eta = el('span', 'aio-module-eta');
+            bar.after(eta);
+            let startedAt = 0;
+
+            const updateEta = () => {
+                eta.hidden = bar.hidden;
+                if (bar.hidden) {
+                    eta.textContent = '';
+                    startedAt = 0;
+                    return;
+                }
+                const percent = Number.parseFloat(fill.style.width) || 0;
+
+                if (!startedAt || percent <= 0) {
+                    startedAt = performance.now();
+                    eta.textContent = 'Restzeit wird ermittelt';
+                    return;
+                }
+
+                if (percent >= 100) {
+                    eta.textContent = '';
+                    startedAt = 0;
+                    return;
+                }
+
+                const elapsed = performance.now() - startedAt;
+                const seconds = Math.ceil(
+                    elapsed / Math.max(percent, 1) * (100 - percent) / 1000
+                );
+                const hours = Math.floor(seconds / 3600);
+                const minutes = Math.floor(seconds % 3600 / 60);
+                const rest = seconds % 60;
+                eta.textContent = hours
+                    ? `Rest ca. ${hours} h ${minutes} min`
+                    : minutes
+                        ? `Rest ca. ${minutes} min ${rest} s`
+                        : `Rest ca. ${rest} s`;
+            };
+            const etaObserver = new MutationObserver(updateEta);
+            etaObserver.observe(fill,
+                { attributes: true, attributeFilter: ['style'] });
+            etaObserver.observe(bar,
+                { attributes: true, attributeFilter: ['hidden'] });
+            eta.hidden = bar.hidden;
+        }
+
         // INITIALISIERUNG
         // =================================================
 
@@ -7240,20 +8465,7 @@
             )) {
                 toolsTargetCenter.value = storedToolTarget;
             }
-            quickCenter.replaceChildren(
-                new Option('Leitstelle wählen', ''),
-                ...centers
-                    .slice()
-                    .sort((a, b) =>
-                        String(a.caption ?? '').localeCompare(
-                            String(b.caption ?? ''), 'de'
-                        )
-                    )
-                    .map(center => new Option(
-                        `${center.caption} (${center.id})`,
-                        String(center.id)
-                    ))
-            );
+            drawQuickSettings();
             shareCenter.replaceChildren(
                 new Option('Leitstelle wählen', ''),
                 ...centers
@@ -7271,7 +8483,6 @@
             const toolPreferences =
                 await GM.getValue(toolsPreferencesKey, {});
             const preferenceControls = {
-                quickCenter,
                 toolsName,
                 toolsStart,
                 toolsDigits,
@@ -7339,6 +8550,7 @@
             }
 
             recruitEducation.disabled = recruitMode.value !== 'trained';
+            updateQueuedModules();
             drawCenters();
             drawStations();
             drawExtensions();
@@ -7534,6 +8746,48 @@
 
             #nilspe-all-in-one .aio-center-list {
                 max-height: min(60vh, 620px);
+            }
+
+            #nilspe-all-in-one .aio-quick-scroll {
+                max-height: min(65vh, 680px);
+                overflow: auto;
+            }
+
+            #nilspe-all-in-one .aio-page > input[type="search"] {
+                width: 100%;
+                height: 30px;
+                margin: 2px 0 8px;
+            }
+
+            #nilspe-all-in-one .aio-quick-table {
+                width: 100%;
+                border-collapse: collapse;
+                text-align: left;
+            }
+
+            #nilspe-all-in-one .aio-quick-table th,
+            #nilspe-all-in-one .aio-quick-table td {
+                padding: 7px 10px;
+                border-bottom: 1px solid #8883;
+                text-align: left;
+            }
+
+            #nilspe-all-in-one .aio-quick-table th {
+                position: sticky;
+                top: 0;
+                background: #4c4c4c;
+                z-index: 1;
+            }
+
+            #nilspe-all-in-one .aio-quick-table tr:nth-child(even) {
+                background: #8881;
+            }
+
+            #nilspe-all-in-one .aio-quick-table input[type="checkbox"] {
+                position: static !important;
+                width: 16px !important;
+                height: 16px !important;
+                margin: 0 !important;
             }
 
             #nilspe-all-in-one .aio-check {
@@ -7918,6 +9172,18 @@
                 width: 0;
                 height: 100%;
                 background: #337ab7;
+            }
+
+            #nilspe-all-in-one .aio-module-eta {
+                display: block;
+                min-height: 18px;
+                margin-top: 4px;
+                font-size: 12px;
+                opacity: .8;
+            }
+
+            #nilspe-all-in-one .aio-module-eta[hidden] {
+                display: none;
             }
 
             @media (max-width: 1050px) {
