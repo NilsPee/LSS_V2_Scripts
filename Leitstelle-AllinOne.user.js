@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.8
+ // @version      0.6.0-beta.9
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.8';
+    const VERSION = '0.6.0-beta.9';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -8687,7 +8687,10 @@ const KNOWN_VEHICLES = new Map([
         const selectionGrid = el('div', 'aio-config-grid');
         const applySelection = button('Auswahl übernehmen', 'primary');
         const selectionStatus = el('p', 'aio-muted', 'Noch keine Module ausgewählt.');
-        selection.append(selectionGrid, row(applySelection), selectionStatus);
+        const moduleSelection = el('div');
+        moduleSelection.append(selectionGrid, row(applySelection), selectionStatus);
+        moduleSelection.hidden = true;
+        selection.append(moduleSelection);
         const savedSettings = el('section', 'aio-config-save');
         savedSettings.append(centralTypeLabel, row(field('Namenspräfix', centralPrefix),
             field('Personal-Soll', centralStaff), field('Automatische Werbung', centralHiring)),
@@ -8780,7 +8783,10 @@ const KNOWN_VEHICLES = new Map([
         const manualBuildingIds = new Set(manualBuildingActions.map(x => x[0]));
         const vehiclePhaseIds = ['vehicle','max','crew'];
         function renderConfirmedModules() {
-            const visible = sections.filter(section => section.ids.some(id => confirmedActions.has(id)));
+            const hasType = Boolean(buildingType.value);
+            moduleSelection.hidden = !hasType;
+            stationPanel.hidden = !hasType;
+            const visible = hasType ? sections.filter(section => section.ids.some(id => confirmedActions.has(id))) : [];
             // Nicht ausgewählte Module bleiben als DOM-Objekte erhalten,
             // werden aber nicht in der Einstellungsseite angezeigt.
             for (const section of sections) section.details.hidden = !visible.includes(section);
