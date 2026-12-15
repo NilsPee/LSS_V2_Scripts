@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.9
+ // @version      0.6.0-beta.10
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.9';
+    const VERSION = '0.6.0-beta.10';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -7779,6 +7779,23 @@ const KNOWN_VEHICLES = new Map([
         shareCells.checked = true;
         shareRun.disabled = true;
         shareProgress.append(shareFill);
+        const sharingOptions = el('div', 'aio-sharing-options');
+        const sharingHead = el('div', 'aio-sharing-row aio-sharing-head');
+        sharingHead.append(el('strong','','Freigeben'),el('strong','','Bereich'),el('strong','','Gebühr'));
+        sharingOptions.append(sharingHead);
+        for (const [name,checkbox,percent] of [
+            ['Krankenhausbetten',shareHospitals,shareHospitalPercent],
+            ['Zellen',shareCells,shareCellPercent]
+        ]) {
+            const line = el('div','aio-sharing-row');
+            const label = el('label','aio-sharing-check');
+            label.append(checkbox);
+            checkbox.setAttribute('aria-label',name+' auswählen');
+            percent.setAttribute('aria-label','Gebühr '+name);
+            line.append(label,el('span','',name),percent);
+            sharingOptions.append(line);
+        }
+        shareList.classList.add('aio-sharing-log');
         sharingPage.append(
             panel('Im Verband freigeben',
                 'Krankenhausbetten und Zellen der Leitstelle freigeben ' +
@@ -7788,12 +7805,7 @@ const KNOWN_VEHICLES = new Map([
                 field('Leitstelle', shareCenter),
                 field('Aktion', shareMode)
             ),
-            row(
-                field('Krankenhausbetten', shareHospitals),
-                field('Gebühr Krankenhaus', shareHospitalPercent),
-                field('Zellen', shareCells),
-                field('Gebühr Zellen', shareCellPercent)
-            ),
+            sharingOptions,
             row(sharePreview, shareRun),
             shareStatus,
             shareProgress,
@@ -9691,6 +9703,27 @@ const KNOWN_VEHICLES = new Map([
             #nilspe-all-in-one .aio-module-log:empty { display: none; }
             #nilspe-all-in-one .aio-config-body .aio-source-panel { margin: 6px 0; }
             #nilspe-all-in-one .aio-config-body .aio-source-grid { max-height: 220px; }
+            #nilspe-all-in-one .aio-sharing-options {
+                width: 100%; max-width: 520px; margin: 10px 0 12px;
+            }
+            #nilspe-all-in-one .aio-sharing-row {
+                display: grid;
+                grid-template-columns: 76px minmax(120px,1fr) 145px;
+                align-items: center; gap: 8px; padding: 5px 8px;
+                border-bottom: 1px solid #8884;
+            }
+            #nilspe-all-in-one .aio-sharing-head {
+                font-size: 12px; background: #8882;
+            }
+            #nilspe-all-in-one .aio-sharing-check {
+                display: flex; align-items: center; justify-content: center; margin: 0;
+            }
+            #nilspe-all-in-one .aio-sharing-check input { margin: 0; }
+            #nilspe-all-in-one .aio-sharing-row select {
+                width: 100%; min-width: 0; height: 28px; margin: 0;
+            }
+            #nilspe-all-in-one .aio-sharing-log { min-height: 0; max-height: 240px; }
+            #nilspe-all-in-one .aio-sharing-log:empty { display: none; }
             #nilspe-all-in-one .aio-unused-column { visibility: hidden; }
             #nilspe-all-in-one .aio-summary {
                 display: grid;
