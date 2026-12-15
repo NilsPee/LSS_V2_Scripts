@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.16
+ // @version      0.6.0-beta.17
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.16';
+    const VERSION = '0.6.0-beta.17';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -8964,14 +8964,20 @@ const KNOWN_VEHICLES = new Map([
         const refitType=select([['','Fahrzeugtyp wählen']]);
         const refitTemplate=select([['','Vorlagen laden']]);
         const refitTarget=input('number','1');refitTarget.value='1';refitTarget.min='1';
-        const refitLoad=button('Vorlagen laden');
+        const refitLoad=button('Umrüstoptionen laden');
+        const refitEditor=el('div','aio-refit-editor');
+        const refitName=input('text','Name der neuen Umrüstung');
+        const refitReusable=input('checkbox');
+        const refitNewOptions=row(field('Name der Umrüstung',refitName),field('Als Spielvorlage speichern',refitReusable));
+        refitNewOptions.hidden=true;
+        let refitLimits=new Map(),refitInputs=new Map(),refitLoadedType='';
         const refitPreview=button('Vorschau');
         const refitRun=button('Umrüstung starten','warning');
         const refitStatus=el('p','aio-muted','Fahrzeugtyp und Spielvorlage auswählen.');
         const refitLog=el('pre','aio-log aio-module-log');
         const refitNodes=[panel('Fahrzeugumrüstung','Einzelausführung · Nur FMS 2 · Nur Credits · Prüfung der aktuellen Fahrzeugwerte.'),
             row(field('Fahrzeugtyp',refitType),field('Umrüstvorlage',refitTemplate),refitLoad,field('Sollanzahl je Wache',refitTarget)),
-            row(refitPreview,refitRun),refitStatus,refitLog];
+            refitEditor,refitNewOptions,row(refitPreview,refitRun),refitStatus,refitLog];
         let refitPlan=null;
         const refitFields={cabin_size:'#vehicle-attr-max-personnel',water_tank_capacity:'#vehicle-attr-water-amount',pump_capacity:'#vehicle-attr-pump-amount',foam_capacity:'#vehicle-attr-foam-amount'};
         function clearRefit(){refitPlan=null;refitRun.disabled=true;}
@@ -8983,7 +8989,7 @@ const KNOWN_VEHICLES = new Map([
             const n=Number(m[1].replace(/[.'\s]/g,''));
             return Number.isSafeInteger(n)?n:null;
         }
-        function refitSignature(){return JSON.stringify([buildingType.value,[...selectedBuildings].sort(),refitType.value,refitTemplate.value,refitTarget.value]);}
+        function refitSignature(){return JSON.stringify([buildingType.value,[...selectedBuildings].sort(),refitType.value,refitTemplate.value,refitTarget.value,refitName.value,refitReusable.checked,[...refitInputs].map(([k,v])=>[k,v.value])]);}
         function refitRefreshTypes(){
             const previous=refitType.value;
             const options=knownVehicleOptions(buildingType.value);
@@ -8998,10 +9004,19 @@ const KNOWN_VEHICLES = new Map([
             const action=new URL(form.getAttribute('action'),location.origin);
             if(action.origin!==location.origin||!action.pathname.endsWith('/refit_vehicle/'+id))throw Error('Umrüstformular nicht eindeutig: '+id+' ('+action.pathname+')');
             const templates=[...(doc.querySelector('#fitting_template_select')?.options??[])].filter(o=>o.value.trim());
-            const commit=[...form.querySelectorAll('button,input[type="submit"],input[type="button"]')].map(e=>(e.value||e.textContent||'').trim()).find(t=>/fahrzeug umrüsten/i.test(t)&&/credits/i.test(t)&&!/coins/i.test(t));
+            const commit=[...doc.querySelectorAll('button,input[type="submit"],input[type="button"]')].map(e=>(e.value||e.textContent||'').trim()).find(t=>/fahrzeug umrüsten/i.test(t)&&/credits/i.test(t)&&!/coins/i.test(t));
             const price=commit?.match(/([\d.'\s]+)\s*Credits/i);
             const cost=price?Number(price[1].replace(/[.'\s]/g,'')):null;
-            return {form,action:action.href,templates,commit,cost};
+            const limits=new Map();
+            for(const k of Object.keys(refitFields)){
+                const wrapper=form.querySelector('#'+k+'_progress');
+                const slider=wrapper?.querySelector('input[type="range"]');
+                const hidden=form.querySelector('input[name="'+k+'_new_value"]');
+                if(!slider||!hidden)continue;
+                const min=Number(slider.getAttribute('min')),max=Number(slider.getAttribute('max')),step=Number(slider.dataset.servstep),value=Number(hidden.value);
+                if([min,max,step,value].every(Number.isSafeInteger)&&step>0&&max>=min&&value>=min&&value<=max)limits.set(k,{min,max,step,value,label:wrapper.querySelector('label')?.textContent.trim()??k});
+            }
+            return {form,action:action.href,templates,commit,cost,limits};
         }
         async function refitValues(id){
             if(!/^\d+$/.test(id))throw Error('Ungültige Vorlagen-ID.');
@@ -9030,8 +9045,34 @@ const KNOWN_VEHICLES = new Map([
             if(Object.values(actual).some(v=>v==null))throw Error('Fahrzeugwerte nicht vollständig lesbar: '+id);
             return {ready:refitNumber(doc.querySelector('#vehicle-attr-fms')?.textContent)===2,done:Object.keys(values).every(k=>actual[k]===values[k])};
         }
-        refitType.onchange=()=>{clearRefit();refitTemplate.replaceChildren(new Option('Vorlagen laden',''));};
-        refitTemplate.onchange=clearRefit;refitTarget.oninput=clearRefit;
+        function resetRefitEditor(){
+            clearRefit();refitLoadedType='';refitLimits.clear();refitInputs.clear();refitEditor.replaceChildren();refitNewOptions.hidden=true;
+            refitTemplate.replaceChildren(new Option('Umrüstoptionen laden',''));
+        }
+        function drawRefitEditor(){
+            refitEditor.replaceChildren();refitInputs.clear();
+            const custom=refitTemplate.value==='custom'&&refitLoadedType===refitType.value;
+            refitNewOptions.hidden=!custom;
+            if(!custom)return;
+            for(const [key,limit] of refitLimits){
+                const {min,max,step,value,label}=limit;
+                const wrap=el('div','aio-refit-field'),number=input('number'),slider=input('range');
+                number.min=slider.min=String(min);number.max=slider.max=String(max);
+                number.step='1';slider.step='1';number.value=slider.value=String(value);
+                const normalize=n=>n===value?value:Math.max(min,Math.min(max,min+Math.round((n-min)/step)*step));
+                slider.oninput=()=>{number.value=slider.value=String(normalize(Number(slider.value)));clearRefit();};
+                number.oninput=()=>{if(number.value!=='')slider.value=number.value;clearRefit();};
+                number.onchange=()=>{if(number.value!=='')number.value=slider.value=String(normalize(Number(number.value)));clearRefit();};
+                refitInputs.set(key,number);
+                const line=el('div','aio-refit-line');line.append(number,slider);
+                const scale=el('div','aio-refit-scale');scale.append(el('span','',fmt(min)),el('span','','Schrittweite '+fmt(step)),el('span','',fmt(max)));
+                wrap.append(el('strong','',label),line,scale);refitEditor.append(wrap);
+            }
+            refitEditor.append(el('p','aio-muted','Grenzwerte aus dem aktuellen Spielformular. Individuelle Umrüstungen bleiben bis zur verifizierten Preisberechnung ohne Kauf-Freigabe.'));
+        }
+        refitType.onchange=resetRefitEditor;
+        refitTemplate.onchange=()=>{clearRefit();drawRefitEditor();};
+        refitName.oninput=refitReusable.onchange=refitTarget.oninput=clearRefit;
         refitLoad.onclick=async()=>{
             if(busy||orchestrating)return;
             clearRefit();setBusy(true);
@@ -9042,8 +9083,11 @@ const KNOWN_VEHICLES = new Map([
                 const sample=list.find(v=>statusOf(v)===2)??list[0];
                 if(!sample)throw Error('Kein passendes Fahrzeug in ausgewählten Wachen.');
                 const form=await refitForm(Number(sample.id));
-                refitTemplate.replaceChildren(new Option('Vorlage auswählen',''),...(form?.templates??[]).map(o=>new Option(o.textContent.trim(),o.value)));
-                refitStatus.textContent=form?.templates.length?form.templates.length+' Spielvorlagen gefunden.':'Keine Umrüstvorlagen gefunden.';
+                refitLimits=form?.limits??new Map();refitLoadedType=refitType.value;
+                refitTemplate.replaceChildren(new Option('Umrüstung auswählen',''),...(refitLimits.size?[new Option('Neue individuelle Umrüstung','custom')]:[]),...(form?.templates??[]).map(o=>new Option(o.textContent.trim(),o.value)));
+                if(refitLimits.size)refitTemplate.value='custom';
+                drawRefitEditor();
+                refitStatus.textContent=refitLimits.size+' einstellbare Eigenschaften · '+(form?.templates.length??0)+' Spielvorlagen gefunden.';
             }catch(e){refitStatus.textContent='Fehler: '+e.message;}finally{setBusy(false);}
         };
         async function refitScan(b,type,values){
@@ -9070,7 +9114,13 @@ const KNOWN_VEHICLES = new Map([
                 if(!refitType.value||!template||!Number.isSafeInteger(target)||target<1)throw Error('Typ, Vorlage und Sollanzahl prüfen.');
                 const stations=selectedToolBuildings();if(!stations.length)throw Error('Wachen auswählen.');
                 await loadVehicles(true);
-                const values=await refitValues(template),tasks=[];
+                const custom=template==='custom';
+                if(custom&&(refitLoadedType!==refitType.value||!refitInputs.size||refitName.value.trim().length<2))throw Error('Umrüstoptionen laden und Namen (mindestens 2 Zeichen) eingeben.');
+                const values=custom?Object.fromEntries([...refitInputs].map(([k,v])=>{
+                    const n=Number(v.value),l=refitLimits.get(k);
+                    if(v.value===''||!Number.isSafeInteger(n)||n<l.min||n>l.max||(n!==l.value&&(n-l.min)%l.step!==0))throw Error('Ungültiger Zielwert: '+l.label);
+                    return [k,n];
+                })):await refitValues(template),tasks=[];
                 let complete=0,runningCount=0,blocked=0,cost=0,index=0;
                 for(const b of stations){
                     if(cancelled)throw Error('Vorschau abgebrochen.');
@@ -9080,14 +9130,19 @@ const KNOWN_VEHICLES = new Map([
                     if(scan.uncertain){blocked++;continue;}
                     for(const id of scan.candidates.slice(0,Math.max(0,target-scan.done-scan.running))){
                         const form=await refitForm(id);
-                        if(!form?.commit||!Number.isSafeInteger(form.cost)||form.cost<0||!form.templates.some(o=>o.value===template)){blocked++;continue;}
-                        tasks.push({id,building:Number(b.id),cost:form.cost});cost+=form.cost;
+                        if(custom){
+                            if(!form||Object.entries(values).some(([k,n])=>{const l=form.limits.get(k);return !l||n<l.min||n>l.max||(n!==l.value&&(n-l.min)%l.step!==0);})){blocked++;continue;}
+                            tasks.push({id,building:Number(b.id),cost:null});
+                        }else{
+                            if(!form?.commit||!Number.isSafeInteger(form.cost)||form.cost<0||!form.templates.some(o=>o.value===template)){blocked++;continue;}
+                            tasks.push({id,building:Number(b.id),cost:form.cost});cost+=form.cost;
+                        }
                         await sleep(ACTION_DELAY);
                     }
                 }
-                refitPlan={signature:refitSignature(),time:Date.now(),template,type,target,values,tasks,cost};
-                refitStatus.textContent=fmt(tasks.length)+' Umrüstungen · '+fmt(cost)+' Credits · '+fmt(complete)+' fertig · '+fmt(runningCount)+' laufend (vorsorglich angerechnet) · '+fmt(blocked)+' unklare Wachen/Fahrzeuge';
-                refitLog.textContent=Object.entries(values).map(([k,v])=>({cabin_size:'Kabine',water_tank_capacity:'Wassertank',pump_capacity:'Pumpe',foam_capacity:'Schaummittel'}[k])+': '+fmt(v)).join(' · ')+'\n'+tasks.slice(0,100).map(t=>buildingLabel(t.building)+' · Fahrzeug '+t.id+' · '+fmt(t.cost)+' Credits').join('\n')+(tasks.length>100?'\nWeitere '+(tasks.length-100)+' Aufgaben':'');
+                refitPlan=custom?null:{signature:refitSignature(),time:Date.now(),template,type,target,values,tasks,cost};
+                refitStatus.textContent=fmt(tasks.length)+' Umrüstungen · '+(custom?'Preis noch nicht verifiziert – Start gesperrt':fmt(cost)+' Credits')+' · '+fmt(complete)+' fertig · '+fmt(runningCount)+' laufend (vorsorglich angerechnet) · '+fmt(blocked)+' unklare Wachen/Fahrzeuge';
+                refitLog.textContent=Object.entries(values).map(([k,v])=>({cabin_size:'Kabine',water_tank_capacity:'Wassertank',pump_capacity:'Pumpe',foam_capacity:'Schaummittel'}[k])+': '+fmt(v)).join(' · ')+'\n'+tasks.slice(0,100).map(t=>buildingLabel(t.building)+' · Fahrzeug '+t.id+' · '+(t.cost==null?'Preis offen':fmt(t.cost)+' Credits')).join('\n')+(tasks.length>100?'\nWeitere '+(tasks.length-100)+' Aufgaben':'');
             }catch(e){clearRefit();refitStatus.textContent='Fehler: '+e.message;}finally{setBusy(false);}
         };
         refitRun.onclick=async()=>{
@@ -9420,8 +9475,7 @@ const KNOWN_VEHICLES = new Map([
         };
         buildingType.addEventListener('change', () => {
             confirmedActions.clear();
-            clearRefit();
-            refitTemplate.replaceChildren(new Option('Vorlagen laden',''));
+            resetRefitEditor();
             recruitEnabled.checked = false;
             syncRecruitType();
             for (const [id,box] of actionBoxes) {
@@ -10236,6 +10290,12 @@ const KNOWN_VEHICLES = new Map([
             #nilspe-all-in-one .aio-stats-center-box {margin:8px 0;}
             #nilspe-all-in-one .aio-stats-center-box .aio-source-grid {max-height:200px;}
             #nilspe-all-in-one .aio-stats-table {min-width:600px;}
+            #nilspe-all-in-one .aio-refit-editor {display:grid;gap:12px;margin:8px 0;}
+            #nilspe-all-in-one .aio-refit-editor:empty {display:none;}
+            #nilspe-all-in-one .aio-refit-field {border:1px solid #8884;border-radius:4px;padding:10px;}
+            #nilspe-all-in-one .aio-refit-line {display:grid;grid-template-columns:110px minmax(0,1fr);align-items:center;gap:12px;margin-top:8px;}
+            #nilspe-all-in-one .aio-refit-line input[type=range] {width:100%;padding:0;box-shadow:none;background:transparent;accent-color:#5cb85c;}
+            #nilspe-all-in-one .aio-refit-scale {display:flex;justify-content:space-between;margin-left:122px;font-size:11px;opacity:.8;}
             #nilspe-all-in-one .aio-unused-column { visibility: hidden; }
             #nilspe-all-in-one .aio-summary {
                 display: grid;
