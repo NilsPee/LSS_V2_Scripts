@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.4
+ // @version      0.6.0-beta.5
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.4';
+    const VERSION = '0.6.0-beta.5';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -49,7 +49,6 @@
         {
             id: 'plan', title: 'Planung',
             tabs: [
-                ['templates', 'Alte Vorlagen'],
                 ['run', 'Ablauf']
             ]
         }
@@ -92,6 +91,107 @@
         [26, 'Seenotrettungswache'],
         [29, 'Autobahnpolizei']
     ]);
+
+const KNOWN_VEHICLES = new Map([
+    [0, [
+      [0, 'LF 20'], [1, 'LF 10'], [2, 'DLK 23'], [3, 'ELW 1'],
+      [4, 'RW'], [5, 'GW-A'], [6, 'LF 8/6'], [7, 'LF 20/16'],
+      [8, 'LF 10/6'], [9, 'LF 16-TS'], [10, 'GW-Oel'],
+      [11, 'GW-L2-Wasser'], [12, 'GW-Messtechnik'], [13, 'SW 1000'],
+      [14, 'SW 2000'], [15, 'SW 2000-Tr'], [16, 'SW Kats'],
+      [17, 'TLF 2000'], [18, 'TLF 3000'], [19, 'TLF 8/8'],
+      [20, 'TLF 8/18'], [21, 'TLF 16/24-Tr'], [22, 'TLF 16/25'],
+      [23, 'TLF 16/45'], [24, 'TLF 20/40'], [25, 'TLF 20/40-SL'],
+      [26, 'TLF 16'], [27, 'GW-Gefahrgut'], [30, 'HLF 20'],
+      [33, 'GW-Hoehenrettung'], [34, 'ELW 2'], [36, 'MTW'],
+      [37, 'TSF-W'], [46, 'WLF'], [47, 'AB-Ruest'],
+      [48, 'AB-Atemschutz'], [49, 'AB-Oel'], [53, 'Dekon-P'],
+      [54, 'AB-Dekon-P'], [57, 'FwK'], [62, 'AB-Schlauch'],
+      [63, 'GW-Taucher'], [64, 'GW-Wasserrettung'], [70, 'MZB'],
+      [71, 'AB-MZB'], [73, 'GRTW'], [75, 'FLF'],
+      [76, 'Rettungstreppe'], [77, 'AB-Gefahrgut'],
+      [78, 'AB-Einsatzleitung'], [83, 'GW-Werkfeuerwehr'],
+      [84, 'ULF mit Loescharm'], [85, 'TM 50'], [86, 'Turboloescher'],
+      [87, 'TLF 4000'], [88, 'KLF'], [89, 'MLF'], [90, 'HLF 10'],
+      [104, 'GW-L1'], [105, 'GW-L2'], [106, 'MTF-L'], [107, 'LF-L'],
+      [108, 'AB-L'], [111, 'NEA50 (FW)'], [113, 'NEA200 (FW)'],
+      [114, 'GW-Luefter'], [115, 'Anh Luefter'], [116, 'AB-Luefter'],
+      [117, 'AB-Tank'], [118, 'Kleintankwagen'], [119, 'AB-Loesch'],
+      [120, 'Tankwagen'], [121, 'GTLF'], [126, 'MTF Drohne'],
+      [128, 'ELW 1 Drohne'], [129, 'ELW 2 Drohne'],
+      [138, 'GW-Verpflegung'], [139, 'GW-Kueche'],
+      [140, 'MTW-Verpflegung'], [141, 'FKH'], [142, 'AB-Kueche'],
+      [143, 'Anh Schlauch'], [162, 'RW Schiene'], [163, 'HLF Schiene'],
+      [164, 'AB Schiene'], [166, 'PTLF 4000'], [167, 'SLF'],
+      [168, 'Anh Sonderloeschmittel'], [169, 'AB-Sonderloeschmittel'],
+      [170, 'AB-Wasser/Schaum'], [179, 'AB-NEA50'], [180, 'AB-NEA200'],
+      [185, 'GW-Tierrettung'], [186, 'Anh Tierrettung']
+    ]],
+    [18, []],
+    [2, [
+      [28, 'RTW'], [29, 'NEF'], [38, 'KTW'], [55, 'KdoW-LNA'],
+      [56, 'KdoW-OrgL'], [73, 'GRTW'], [74, 'NAW'], [97, 'ITW']
+    ]],
+    [20, []],
+    [6, [
+      [32, 'FuStW'], [52, 'GefKw'], [94, 'DhuFueKw'],
+      [95, 'Polizeimotorrad'], [98, 'Zivilstreifenwagen'],
+      [103, 'FuStW (DGL)']
+    ]],
+    [19, []],
+    [9, [
+      [39, 'GKW'], [40, 'MTW-TZ'], [41, 'MzGW (FGr N)'],
+      [42, 'LKW K 9'], [43, 'BrmG R'], [44, 'Anh DLE'], [45, 'MLW 5'],
+      [65, 'LKW 7 Lkr 19 tm'], [66, 'Anh MzB'], [67, 'Anh SchlB'],
+      [68, 'Anh MzAB'], [69, 'Tauchkraftwagen'], [92, 'Anh Hund'],
+      [93, 'MTW-O'], [100, 'MLW 4'], [101, 'Anh SwPu'], [102, 'Anh 7'],
+      [109, 'MzGW SB'], [110, 'NEA50 (THW)'], [112, 'NEA200 (THW)'],
+      [122, 'LKW 7 Lbw (FGr E)'], [123, 'LKW 7 Lbw (FGr WP)'],
+      [124, 'MTW-OV'], [125, 'MTW-TR UL (Drohne)'],
+      [144, 'FueKW (THW)'], [145, 'FueKomKW'], [146, 'Anh FueLa'],
+      [147, 'FmKW'], [148, 'MTW-FGr K'],
+      [176, 'LKW 7 Lbw (FGr Log-V)'], [177, 'MTW-FGr Log-V'],
+      [178, 'Anh 12 Lbw (FGr Log-V)'], [181, 'MzGW (FGr BrB)'],
+      [182, 'Mobilkran'], [183, 'Anh Plattform (FGr BrB)']
+    ]],
+    [11, [
+      [35, 'leBefKw'], [50, 'GruKw'], [51, 'FueKw'], [52, 'GefKw'],
+      [72, 'WaWe 10'], [79, 'SEK - ZF'], [80, 'SEK - MTF'],
+      [81, 'MEK - ZF'], [82, 'MEK - MTF'], [94, 'DhuFueKw'],
+      [134, 'Pferdetransporter klein'], [135, 'Pferdetransporter gross'],
+      [136, 'Anh Pferdetransport'], [137, 'Zugfahrzeug Pferdetransport'],
+      [165, 'LauKW']
+    ]],
+    [12, [
+      [28, 'RTW'], [58, 'KTW Typ B'], [59, 'ELW 1 (SEG)'],
+      [60, 'GW-San'], [63, 'GW-Taucher'], [64, 'GW-Wasserrettung'],
+      [70, 'MZB'], [91, 'Rettungshundefahrzeug'],
+      [127, 'GW UAS (Drohnenfahrzeug)'], [130, 'GW-Bt'],
+      [131, 'Bt-Kombi'], [132, 'FKH'], [133, 'Bt LKW'],
+      [171, 'GW TeSi'], [172, 'LKW Technik (Notstrom)'],
+      [173, 'MTW TeSi'], [174, 'Anh TeSi'], [175, 'NEA 50']
+    ]],
+    [13, [[61, 'Polizeihubschrauber'], [96, 'Außenlastbehälter'],
+      [156, 'Polizeihubschrauber mit Winde']]],
+    [15, [[63, 'GW-Taucher'], [64, 'GW-Wasserrettung'], [70, 'MZB']]],
+    [5, [[31, 'RTH'], [157, 'RTH Winde']]],
+    [17, [[79, 'SEK - ZF'], [80, 'SEK - MTF'], [81, 'MEK - ZF'], [82, 'MEK - MTF']]],
+    [21, [[91, 'Rettungshundefahrzeug']]],
+    [24, [[134, 'Pferdetransporter klein'], [135, 'Pferdetransporter groß'],
+      [136, 'Anh Pferdetransport'], [137, 'Zugfahrzeug Pferdetransport']]],
+    [25, [[149, 'GW-Bergrettung (NEF)'], [150, 'GW-Bergrettung'],
+      [151, 'ELW Bergrettung'], [152, 'ATV'],
+      [153, 'Hundestaffel (Bergrettung)'], [154, 'Schneefahrzeug'],
+      [155, 'Anh Höhenrettung (Bergrettung)'],
+      [158, 'GW-Höhenrettung (Bergrettung)']]],
+    [26, [[159, 'Seenotrettungskreuzer'], [160, 'Seenotrettungsboot']]],
+    [28, [[161, 'Hubschrauber (Seenotrettung)']]],
+    [29, [[32, 'FuStW'], [184, 'FuStW (AP)']]]
+  ]);
+
+  KNOWN_VEHICLES.set(18, KNOWN_VEHICLES.get(0));
+  KNOWN_VEHICLES.set(20, KNOWN_VEHICLES.get(2));
+  KNOWN_VEHICLES.set(19, KNOWN_VEHICLES.get(6));
 
     const QUALIFICATIONS = new Map([
         [12, 'gw_messtechnik'],
@@ -1801,7 +1901,7 @@
         }
 
         // Alte interne Seiten bleiben als Referenzen für bestehende Module erhalten.
-        for (const id of ['extensions', 'vehicles', 'trailers', 'buildingTools', 'vehicleTools', 'recruiters']) {
+        for (const id of ['extensions', 'vehicles', 'trailers', 'buildingTools', 'vehicleTools', 'recruiters', 'templates']) {
             const node = el('div', 'aio-page');
             node.hidden = true;
             content.append(node);
@@ -2861,8 +2961,34 @@
             'Fehlende Erweiterungen kaufen oder Status ändern.'
         ));
 
-        const extensionList = el('div');
-        extensionsPage.append(extensionList);
+        const extensionList = el('div', 'aio-compact-list');
+        const extensionCount = el('span','aio-muted');
+        const extensionAll = button('Alle kaufen');
+        const extensionNone = button('Keine kaufen');
+        const extensionSort = button('Nach ID sortieren');
+        const extensionHead = el('div','aio-extension aio-table-head');
+        for (const title of ['Nr.','Erweiterung','Kaufen','Status','Reihenfolge']) extensionHead.append(el('strong','',title));
+        extensionsPage.append(row(extensionAll,extensionNone,extensionSort,extensionCount),extensionHead,extensionList);
+        function updateExtensionRows() {
+            let position = 0;
+            for (const line of extensionList.children) {
+                if (line.dataset.type == null) continue;
+                const active = line.querySelector('input[type="checkbox"]').checked;
+                line.classList.toggle('aio-selected-row',active);
+                line.firstElementChild.textContent = active ? String(++position)+'.' : '–';
+            }
+            extensionCount.textContent = `${position} ausgewählt`;
+        }
+        function setAllExtensions(checked) {
+            for (const box of extensionList.querySelectorAll('input[type="checkbox"]')) box.checked = checked;
+            updateExtensionRows(); invalidate();
+        }
+        extensionAll.onclick = () => setAllExtensions(true);
+        extensionNone.onclick = () => setAllExtensions(false);
+        extensionSort.onclick = () => {
+            extensionList.append(...[...extensionList.children].filter(x=>x.dataset.type!=null).sort((a,b)=>Number(a.dataset.type)-Number(b.dataset.type)));
+            updateExtensionRows(); invalidate();
+        };
 
         function drawExtensions(saved = []) {
             extensionList.replaceChildren();
@@ -2944,27 +3070,17 @@
                     'aio-inline'
                 );
 
-                buyLabel.append(
-                    buy,
-                    el(
-                        'span',
-                        '',
-                        'Bei Bedarf kaufen'
-                    )
-                );
+                buyLabel.append(buy);
+                buy.setAttribute('aria-label', `${name} kaufen`);
+                buy.onchange = () => { updateExtensionRows(); invalidate(); };
 
                 const enabled = select(STATES);
                 enabled.value = stateTo(old?.enabled);
 
-                line.append(
-                    el(
-                        'strong',
-                        '',
-                        `${name} (${id})`
-                    ),
-                    buyLabel,
-                    field('Status', enabled)
-                );
+                const nameNode = el('strong','aio-compact-name',`${name} (${id})`);
+                nameNode.title = `${name} (${id})`;
+                line.append(el('span','aio-order-position','–'),nameNode,buyLabel,enabled);
+                enabled.setAttribute('aria-label', `${name}: Status`);
                 const up = button('↑');
                 const down = button('↓');
                 up.title = 'Erweiterung nach oben verschieben';
@@ -2977,11 +3093,16 @@
                     if (line.nextElementSibling) extensionList.insertBefore(line.nextElementSibling, line);
                     invalidate();
                 };
-                line.append(row(up, down));
+                const arrows = el('div','aio-compact-arrows');
+                arrows.append(up,down);
+                line.append(arrows);
+                up.addEventListener('click',updateExtensionRows);
+                down.addEventListener('click',updateExtensionRows);
                 fragment.append(line);
             }
 
             extensionList.append(fragment);
+            updateExtensionRows();
         }
 
         // =================================================
@@ -2995,21 +3116,66 @@
             'Feste Anzahl pro Wache. Leere Felder bleiben unverändert.'
         ));
 
-        const vehicleList = el('div');
+        const vehicleList = el('div','aio-compact-list');
+        const vehicleCatalogCache = new Map();
+        const vehicleCatalogStatus = el('span','aio-muted');
+        const vehicleSearch = input('search','Fahrzeug suchen …');
+        const vehicleHead = el('div','aio-vehicle aio-table-head');
+        for (const title of ['Fahrzeugtyp','Sollbestand','Max. Personal','Besatzung','Personalaktion','']) vehicleHead.append(el('strong','',title));
         const addVehicle = button(
             'Fahrzeugtyp hinzufügen'
         );
 
-        vehiclesPage.append(
-            vehicleList,
-            addVehicle
-        );
+        vehiclesPage.append(row(vehicleSearch,vehicleCatalogStatus,addVehicle),vehicleHead,vehicleList);
+        vehicleSearch.oninput = () => {
+            const query = vehicleSearch.value.trim().toLocaleLowerCase('de');
+            for (const line of vehicleList.children) {
+                const type = line.querySelector('select');
+                line.hidden = Boolean(query && !String(type?.selectedOptions[0]?.textContent ?? '').toLocaleLowerCase('de').includes(query));
+            }
+        };
+        function knownVehicleOptions(type) {
+            const options = new Map(KNOWN_VEHICLES.get(Number(type)) ?? []);
+            for (const [id,name] of vehicleCatalogCache.get(Number(type)) ?? []) options.set(id,name);
+            return options;
+        }
+        function populateVehicleCatalog() {
+            if (!buildingType.value) return;
+            const existing = new Set([...vehicleList.children].map(line => line.querySelector('select')?.value).filter(Boolean).map(Number));
+            const options = knownVehicleOptions(buildingType.value);
+            for (const [id,name] of [...options].sort((a,b)=>a[1].localeCompare(b[1],'de'))) {
+                if (!existing.has(id)) addVehicleRow({type:id,name});
+            }
+            vehicleCatalogStatus.textContent = `${options.size} bekannte Fahrzeugtypen`;
+        }
+        async function discoverCurrentVehicleCatalog() {
+            const type = Number(buildingType.value);
+            if (!buildingType.value || vehicleCatalogCache.has(type)) return;
+            const candidates = buildingsByType.get(type) ?? [];
+            const sample = candidates.find(b=>selectedBuildings.has(Number(b.id))) ?? candidates.find(b=>selectedCenters.has(centerId(b))) ?? candidates[0];
+            if (!sample) return;
+            vehicleCatalogStatus.textContent = 'Fahrzeugtypen werden ergänzt …';
+            try {
+                const doc = await fetchPage(`/buildings/${sample.id}/vehicles/new`);
+                const options = new Map();
+                for (const link of doc.querySelectorAll('section.purchase a[href]')) {
+                    const parts = new URL(link.getAttribute('href'),location.origin).pathname.split('/').filter(Boolean);
+                    if (parts.length !== 4 || parts[0] !== 'vehicle' || parts[3] !== 'credits' || !Number.isSafeInteger(Number(parts[2]))) continue;
+                    const section = link.closest('section.purchase');
+                    const id = Number(parts[2]);
+                    options.set(id, section.dataset.vehicleName || section.closest('.vehicle_type')?.querySelector('b')?.textContent?.trim() || vehicleTypes.find(x=>x[0]===id)?.[1] || `Fahrzeug ${id}`);
+                }
+                vehicleCatalogCache.set(type,options);
+                if (Number(buildingType.value)===type) { populateVehicleCatalog(); vehicleSearch.oninput(); }
+            } catch (error) {
+                if (Number(buildingType.value)===type) vehicleCatalogStatus.textContent = 'Bekannte Fahrzeugtypen (Live-Ergänzung fehlgeschlagen)';
+            }
+        }
 
         function addVehicleRow(saved = {}) {
-            const options = [
-                ['', 'Fahrzeugtyp wählen'],
-                ...vehicleTypes
-            ];
+            const available = knownVehicleOptions(buildingType.value);
+            const existing = new Set([...vehicleList.children].map(line=>line.querySelector('select')?.value).filter(Boolean).map(Number));
+            const options = saved.type != null ? [[saved.type,saved.name ?? available.get(Number(saved.type)) ?? vehicleTypes.find(x=>x[0]===Number(saved.type))?.[1] ?? `Fahrzeug ${saved.type}`]] : [['', 'Fahrzeugtyp wählen'], ...vehicleTypes.filter(([id])=>!existing.has(id))];
 
             if (
                 saved.type != null &&
@@ -3064,14 +3230,16 @@
                 'aio-vehicle'
             );
 
-            line.append(
-                field('Fahrzeugtyp', type),
-                field('Sollbestand', count),
-                field('Maximalpersonal', max),
-                field('Zielbesatzung', crew),
-                field('Personalaktion', mode),
-                remove
-            );
+            line.append(type,count,max,crew,mode,remove);
+            for (const [control,label] of [[type,'Fahrzeugtyp'],[count,'Sollbestand'],[max,'Maximalpersonal'],[crew,'Zielbesatzung'],[mode,'Personalaktion']]) control.setAttribute('aria-label',label);
+            for (const control of [count,max,crew]) control.placeholder = '–';
+            remove.textContent = '×';
+            remove.title = 'Fahrzeugzeile entfernen';
+            function markVehicleRow() {
+                line.classList.toggle('aio-selected-row',[count,max,crew].some(x=>x.value!==''));
+            }
+            for (const control of [count,max,crew]) control.addEventListener('input',markVehicleRow);
+            markVehicleRow();
 
             remove.onclick = () => {
                 line.remove();
@@ -3079,6 +3247,7 @@
             };
 
             vehicleList.append(line);
+            for (const [id,col] of [['vehicle',1],['max',2],['crew',3],['crew',4]]) line.children[col].classList.toggle('aio-unused-column',!confirmedActions.has(id));
         }
 
         addVehicle.onclick = () => {
@@ -3153,6 +3322,7 @@
             buildingState.value = stateTo(cfg?.enabled);
             vehicleList.replaceChildren();
             for (const rule of cfg?.vehicles ?? []) addVehicleRow(rule);
+            populateVehicleCatalog();
             drawExtensions(cfg?.extensions ?? []);
             toolsStaffTarget.value = cfg?.staff ?? '';
             toolsAutomatic.checked = Boolean(cfg?.hiring);
@@ -3229,11 +3399,8 @@
                     'input[type="number"]'
                 );
 
-                if (!type.value) {
-                    throw new Error(
-                        'Fahrzeugtyp fehlt in einer Zeile.'
-                    );
-                }
+                if (!type.value && [countInput,maxInput,crewInput].every(x=>x.value==='')) return null;
+                if (!type.value) throw new Error('Fahrzeugtyp fehlt in einer Zeile.');
 
                 const count = numeric(countInput);
                 const max = numeric(maxInput);
@@ -3258,11 +3425,9 @@
                     crew,
                     crewMode: mode.value
                 };
-            }).filter(item =>
-                item.count != null ||
-                item.max != null ||
-                item.crew != null
-            );
+            }).filter(item => item && (
+                item.count != null || item.max != null || item.crew != null
+            ));
 
             if (
                 new Set(
@@ -8550,12 +8715,20 @@
             moduleArea.replaceChildren(...visible.map(section => section.details));
             if ([...confirmedActions].some(id => manualBuildingIds.has(id))) moduleArea.append(toolsFeedback);
             settingsFooter.hidden = !visible.length;
+            if (vehiclePhaseIds.some(id=>confirmedActions.has(id))) {
+                populateVehicleCatalog();
+                void discoverCurrentVehicleCatalog();
+            }
             for (const id of vehiclePhaseIds) {
                 const controls = coreModuleControls.get(id);
                 const actions = controls.preview.parentElement;
                 for (const node of [actions.previousElementSibling,actions,actions.nextElementSibling]) {
                     if (node) node.hidden = !confirmedActions.has(id);
                 }
+            }
+            for (const [id,col] of [['vehicle',1],['max',2],['crew',3],['crew',4]]) {
+                const hide = !confirmedActions.has(id);
+                for (const line of [vehicleHead,...vehicleList.children]) if (line.children[col]) line.children[col].classList.toggle('aio-unused-column',hide);
             }
         }
         applySelection.onclick = () => {
@@ -9261,10 +9434,7 @@
 
             #nilspe-all-in-one .aio-extension {
                 display: grid;
-                grid-template-columns:
-                    minmax(180px, 1fr)
-                    minmax(160px, auto)
-                    minmax(150px, 180px);
+                grid-template-columns: 35px minmax(170px,1fr) 65px 145px 80px;
                 gap: 8px;
                 align-items: center;
                 padding: 7px 9px;
@@ -9277,13 +9447,7 @@
 
             #nilspe-all-in-one .aio-vehicle {
                 display: grid;
-                grid-template-columns:
-                    minmax(180px, 1.8fr)
-                    minmax(105px, .8fr)
-                    minmax(120px, .9fr)
-                    minmax(115px, .9fr)
-                    minmax(170px, 1.3fr)
-                    auto;
+                grid-template-columns: minmax(180px,1fr) 95px 105px 100px minmax(145px,.7fr) 35px;
                 gap: 8px;
                 align-items: end;
                 padding: 8px;
@@ -9294,6 +9458,29 @@
                 text-align: left;
             }
 
+            #nilspe-all-in-one .aio-extension,
+            #nilspe-all-in-one .aio-vehicle {
+                align-items: center;
+                padding: 3px 7px;
+                margin: 0 0 2px;
+                min-height: 34px;
+                gap: 6px;
+                background: transparent;
+                border-color: #8884;
+            }
+            #nilspe-all-in-one .aio-compact-list { max-height: 440px; overflow: auto; }
+            #nilspe-all-in-one .aio-extension.aio-selected-row,
+            #nilspe-all-in-one .aio-vehicle.aio-selected-row { background: rgba(92,184,92,.14); border-color: rgba(92,184,92,.45); }
+            #nilspe-all-in-one .aio-table-head { border: 0; background: #8882; font-size: 12px; }
+            #nilspe-all-in-one .aio-compact-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+            #nilspe-all-in-one .aio-extension .aio-inline { margin: 0; justify-content: center; }
+            #nilspe-all-in-one .aio-compact-arrows { display: flex; gap: 3px; justify-content: flex-end; }
+            #nilspe-all-in-one .aio-compact-arrows button,
+            #nilspe-all-in-one .aio-vehicle button { min-width: 24px; padding: 2px 6px; margin: 0; }
+            #nilspe-all-in-one .aio-extension select,
+            #nilspe-all-in-one .aio-vehicle select,
+            #nilspe-all-in-one .aio-vehicle input { width: 100%; min-width: 0; height: 28px; margin: 0; }
+            #nilspe-all-in-one .aio-unused-column { visibility: hidden; }
             #nilspe-all-in-one .aio-summary {
                 display: grid;
                 grid-template-columns:
@@ -9598,10 +9785,7 @@
             }
 
             @media (max-width: 1050px) {
-                #nilspe-all-in-one .aio-vehicle {
-                    grid-template-columns:
-                        repeat(3, minmax(140px, 1fr));
-                }
+                #nilspe-all-in-one .aio-vehicle { grid-template-columns: minmax(140px,1fr) 75px 85px 85px minmax(120px,.7fr) 30px; }
             }
 
             @media (max-width: 720px) {
@@ -9613,13 +9797,9 @@
                     grid-template-columns: 1fr;
                 }
 
-                #nilspe-all-in-one .aio-extension {
-                    grid-template-columns: 1fr;
-                }
-
-                #nilspe-all-in-one .aio-vehicle {
-                    grid-template-columns: 1fr 1fr;
-                }
+                #nilspe-all-in-one .aio-extension { min-width: 490px; }
+                #nilspe-all-in-one .aio-vehicle { min-width: 560px; }
+                #nilspe-all-in-one .aio-config-body { overflow-x: auto; }
 
                 #nilspe-all-in-one .aio-phase-detail-row {
                     align-items: flex-start;
