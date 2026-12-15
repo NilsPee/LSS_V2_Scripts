@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.13
+ // @version      0.6.0-beta.15
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.13';
+    const VERSION = '0.6.0-beta.15';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -8664,14 +8664,15 @@ const KNOWN_VEHICLES = new Map([
         // STATISTIK – ausschließlich lesende Auswertung des lokalen Caches
         // =================================================
         const statsPage = pages.get('stats');
-        const statsScope = select([['all','Alle Leitstellen'],['selected','Ausgewählte Leitstellen'],['custom','Eigene Auswahl']]);
+        const statsScope = select([['all','Alle Leitstellen'],['selected','Ausgewählte Leitstellen']]);
         const statsOrg = select([['','Alle Organisationen'],...['Feuerwehr','Polizei','BePol','Rettungsdienst','THW','Sonstige'].map(x=>[x,x])]);
         const statsBuilding = select([['','Alle Gebäudetypen']]);
         const statsVehicle = select([['','Alle Fahrzeugtypen']]);
         const statsView = select([['overview','Übersicht'],['buildings','Gebäude'],['vehicles','Fahrzeuge'],['staff','Personal'],['extensions','Erweiterungen']]);
         const statsGroup = select([['type','Nach Typ'],['center','Nach Leitstelle'],['org','Nach Organisation']]);
         const statsSearch = input('search','Tabelle durchsuchen …');
-        const statsRefresh = button('Cache erneut lesen');
+        const statsRefresh = button('Statistik aktualisieren (lokaler Cache)');
+        const statsExportType = select([['vehicles','Fahrzeugbestand nach Typ'],['buildings','Gebäudebestand nach Typ'],['centers','Leitstellenübersicht'],['extensions','Erweiterungen nach Typ'],['matrix','Bestandsmatrix je Leitstelle'],['summary','Aktuelle Statistiktabelle']]);
         const statsExport = button('CSV exportieren');
         const statsInfo = el('p','aio-muted');
         const statsCards = el('div','aio-summary');
@@ -8680,16 +8681,9 @@ const KNOWN_VEHICLES = new Map([
         const statsTable = el('table','aio-quick-table aio-stats-table');
         statsScroll.append(statsTable);
         const statsPager = el('div','aio-pagination');
-        const statsCenterBox = el('div','aio-stats-center-box');
-        const statsCenterSearch = input('search','Leitstellen suchen …');
-        const statsCenterList = el('div','aio-source-grid');
-        const statsCenterAll = button('Alle Treffer');
-        const statsCenterNone = button('Treffer abwählen');
-        const statsCenterCount = el('span','aio-muted');
-        statsCenterBox.append(statsCenterSearch,row(statsCenterAll,statsCenterNone,statsCenterCount),statsCenterList);
-        const statsCenters = new Set();
         let statsSnapshot = null, statsLoading = false, statsIndex = 0, statsSort = 1, statsAscending = false;
         let statsRows = [], statsHeaders = [], statsBuildingNames = new Map(), statsVehicleNames = new Map();
+        let statsFiltered = null;
         const statsOrganization = type => {
             if ([0,1,18].includes(type)) return 'Feuerwehr';
             if ([6,8,13,19,29].includes(type)) return 'Polizei';
@@ -8703,31 +8697,10 @@ const KNOWN_VEHICLES = new Map([
         const statsColors = ['#4c91ce','#5cb85c','#e4a344','#a68bd1','#db7777','#4eb5ad','#8c9aaa','#c4b65d'];
         statsPage.append(panel('Bestandsstatistik','Rein lesende Auswertung der gemeinsamen IndexedDB. Keine automatischen Spielaktionen oder API-Abfragen.'),
             row(field('Leitstellen',statsScope),field('Organisation',statsOrg),field('Gebäudetyp',statsBuilding),field('Fahrzeugtyp',statsVehicle)),
-            statsCenterBox,row(field('Auswertung',statsView),field('Gruppierung',statsGroup),statsRefresh,statsExport),
+            row(field('Auswertung',statsView),field('Gruppierung',statsGroup),statsRefresh),
+            row(field('CSV-Auswertung',statsExportType),statsExport),
             statsInfo,statsCards,statsCharts,statsSearch,statsScroll,statsPager);
-        statsCenterBox.hidden = true;
         statsExport.disabled = true;
-        function statsMatchingCenters() {
-            const q = statsCenterSearch.value.trim().toLocaleLowerCase('de');
-            return centers.filter(c=>!q || String(c.caption??'').toLocaleLowerCase('de').includes(q) || String(c.id).includes(q));
-        }
-        function drawStatsCenters() {
-            statsCenterList.replaceChildren();
-            const fragment = document.createDocumentFragment();
-            for (const c of statsMatchingCenters()) {
-                const check = input('checkbox'), id = Number(c.id);
-                check.checked=statsCenters.has(id);
-                check.onchange=()=>{ if(check.checked)statsCenters.add(id);else statsCenters.delete(id);statsCenterCount.textContent=statsCenters.size+' ausgewählt'; resetStatsPage(); };
-                const label=el('label','aio-source-item');
-                label.append(check,el('span','',c.caption??String(id)));
-                fragment.append(label);
-            }
-            statsCenterList.append(fragment);
-            statsCenterCount.textContent=statsCenters.size+' ausgewählt';
-        }
-        statsCenterSearch.oninput=drawStatsCenters;
-        statsCenterAll.onclick=()=>{ for(const c of statsMatchingCenters())statsCenters.add(Number(c.id));drawStatsCenters();resetStatsPage(); };
-        statsCenterNone.onclick=()=>{ for(const c of statsMatchingCenters())statsCenters.delete(Number(c.id));drawStatsCenters();resetStatsPage(); };
         function statsSetOptions(control, blank, values) {
             const previous=control.value;
             control.replaceChildren(new Option(blank,''),...values.map(([id,name])=>new Option(name,String(id))));
@@ -8749,16 +8722,15 @@ const KNOWN_VEHICLES = new Map([
                 statsSnapshot={bs,vs,byId,complete:Boolean(state?.complete)&&!state?.inProgress,readAt:new Date()};
                 statsSetOptions(statsBuilding,'Alle Gebäudetypen',[...new Map(bs.map(b=>[Number(b.building_type),statsBuildingNames.get(Number(b.building_type))??'Gebäudetyp '+b.building_type]))].sort((a,b)=>a[1].localeCompare(b[1],'de')));
                 statsSetOptions(statsVehicle,'Alle Fahrzeugtypen',[...new Map(vs.map(v=>[vehicleType(v),statsVehicleNames.get(vehicleType(v))??'Fahrzeug '+vehicleType(v)]))].sort((a,b)=>a[1].localeCompare(b[1],'de')));
-                drawStatsCenters();resetStatsPage();
+                resetStatsPage();
             } catch(error) {
-                statsSnapshot=null;statsInfo.textContent='Cache konnte nicht gelesen werden: '+error.message;
+                statsSnapshot=null;statsFiltered=null;statsInfo.textContent='Cache konnte nicht gelesen werden: '+error.message;
                 statsCards.replaceChildren();statsCharts.replaceChildren();statsTable.replaceChildren();statsPager.replaceChildren();
-            } finally {statsLoading=false;statsRefresh.disabled=busy;statsExport.disabled=busy||!statsRows.length||!statsSnapshot;}
+            } finally {statsLoading=false;statsRefresh.disabled=busy;statsExport.disabled=busy||!statsSnapshot;}
         }
         statsRefresh.onclick=readStatsCache;
         function resetStatsPage(){statsIndex=0;renderStats();}
         for(const c of [statsScope,statsOrg,statsBuilding,statsVehicle,statsView,statsGroup])c.onchange=()=>{
-            statsCenterBox.hidden=statsScope.value!=='custom';
             statsSort=1;statsAscending=false;resetStatsPage();
         };
         statsSearch.oninput=()=>{statsIndex=0;drawStatsTable();};
@@ -8802,7 +8774,7 @@ const KNOWN_VEHICLES = new Map([
         function renderStats(){
             if(!statsSnapshot)return;
             const {bs,vs,byId,complete,readAt}=statsSnapshot;
-            const centerSet=statsScope.value==='selected'?selectedCenters:statsCenters;
+            const centerSet=selectedCenters;
             const base=bs.filter(b=>{
                 const t=Number(b.building_type),id=t===7?Number(b.id):centerId(b);
                 return (statsScope.value==='all'||centerSet.has(id))&&(!statsBuilding.value||t===Number(statsBuilding.value));
@@ -8816,6 +8788,7 @@ const KNOWN_VEHICLES = new Map([
             });
             const matchingVehicleBuildings=statsVehicle.value?new Set(filteredVehicles.map(v=>Number(v.building_id))):null;
             const filteredBuildings=base.filter(b=>(!statsOrg.value||statsOrganization(Number(b.building_type))===statsOrg.value)&&(!matchingVehicleBuildings||matchingVehicleBuildings.has(Number(b.id))));
+            statsFiltered = { buildings:filteredBuildings, vehicles:filteredVehicles };
             const orgB=new Map(),orgV=new Map(),typeB=new Map(),typeV=new Map(),groupsB=new Map(),groupsV=new Map(),groupsStaff=new Map(),groupsExt=new Map(),fms=new Map();
             const centerIds=new Set();let staff=0,staffKnown=0,active=0,extCount=0;
             for(const b of filteredBuildings){
@@ -8851,8 +8824,8 @@ const KNOWN_VEHICLES = new Map([
             statsCard('Personal (bekannte Werte)',staffKnown?fmt(staff):'–');statsCard('Erweiterungen',fmt(extCount));
             const view=statsView.value;
             if(view==='overview'){
-                statsChart('Gebäude nach Organisation',orgB,true);statsChart('Fahrzeuge nach Organisation',orgV,true);
-                statsChart('Häufigste Gebäudetypen',typeB);statsChart('Häufigste Fahrzeugtypen',typeV);
+                statsChart('Gebäude nach Organisation',orgB,true);statsChart('Häufigste Gebäudetypen',typeB);
+                statsChart('Fahrzeuge nach Organisation',orgV,true);statsChart('Häufigste Fahrzeugtypen',typeV);
                 const keys=new Set([...orgB.keys(),...orgV.keys()]);
                 statsHeaders=['Organisation','Gebäude','Fahrzeuge'];
                 statsRows=[...keys].map(k=>[k,orgB.get(k)??0,orgV.get(k)??0]);
@@ -8902,19 +8875,86 @@ const KNOWN_VEHICLES = new Map([
             const prev=button('Zurück'),next=button('Weiter');prev.disabled=busy||statsIndex===0;next.disabled=busy||(statsIndex+1)*size>=rows.length;
             prev.onclick=()=>{statsIndex--;drawStatsTable();};next.onclick=()=>{statsIndex++;drawStatsTable();};
             statsPager.append(prev,el('span','',fmt(rows.length)+' Gruppen · Seite '+(statsIndex+1)+' / '+Math.max(1,Math.ceil(rows.length/size))),next);
-            statsExport.disabled=busy||!rows.length;
+            statsExport.disabled=busy||!statsSnapshot;
+        }
+        function statsExportData(kind) {
+            const {buildings:bs,vehicles:vs}=statsFiltered;
+            const {byId}=statsSnapshot;
+            const btName=t=>statsBuildingNames.get(t)??'Gebäudetyp '+t;
+            const vtName=t=>statsVehicleNames.get(t)??'Fahrzeug '+t;
+            const cid=b=>!b?0:Number(b.building_type)===7?Number(b.id):centerId(b);
+            const cname=id=>id?byId.get(id)?.caption??'Leitstelle '+id:'Ohne Leitstelle';
+            const sorted=(map,name)=>[...map.entries()].sort((a,b)=>name(a[0]).localeCompare(name(b[0]),'de',{numeric:true})||a[0]-b[0]);
+            function add(map,key,make){if(!map.has(key))map.set(key,make());return map.get(key);}
+            if(kind==='summary')return {headers:statsHeaders,rows:statsSortedRows()};
+            if(kind==='vehicles'){
+                const groups=new Map();
+                for(const v of vs){
+                    const t=vehicleType(v),org=statsVehicleOrg(v,byId.get(Number(v.building_id))),key=t+'|'+org;
+                    const g=add(groups,key,()=>({t,org,n:0,f2:0,f6:0,other:0,unknown:0,crew:0,crewKnown:0,max:0,maxKnown:0}));
+                    g.n++;const f=statusOf(v),c=vehicleCrew(v),m=vehicleMax(v);
+                    if(f===2)g.f2++;else if(f===6)g.f6++;else if(f==null)g.unknown++;else g.other++;
+                    if(c!=null){g.crew+=c;g.crewKnown++;}if(m!=null){g.max+=m;g.maxKnown++;}
+                }
+                return {headers:['Fahrzeugtyp-ID','Fahrzeugtyp','Organisation','Anzahl','FMS 2','FMS 6','Andere FMS','FMS unbekannt','Besatzung gesamt (bekannt)','Besatzung bekannt bei','Maximalpersonal gesamt (bekannt)','Maximalpersonal bekannt bei'],
+                    rows:[...groups.values()].sort((a,b)=>a.org.localeCompare(b.org,'de')||vtName(a.t).localeCompare(vtName(b.t),'de')).map(g=>[g.t,vtName(g.t),g.org,g.n,g.f2,g.f6,g.other,g.unknown,g.crewKnown?g.crew:null,g.crewKnown,g.maxKnown?g.max:null,g.maxKnown])};
+            }
+            if(kind==='buildings'){
+                const groups=new Map();
+                for(const b of bs){
+                    const t=Number(b.building_type),g=add(groups,t,()=>({n:0,on:0,off:0,unknown:0,p:0,pKnown:0,target:0,tKnown:0,level:0,lKnown:0}));
+                    g.n++;if(b.enabled===true)g.on++;else if(b.enabled===false)g.off++;else g.unknown++;
+                    const p=knownNumber(b,['personal_count']),target=knownNumber(b,['personal_count_target']),l=levelOf(b);
+                    if(p!=null){g.p+=p;g.pKnown++;}if(target!=null){g.target+=target;g.tKnown++;}if(l!=null){g.level+=l;g.lKnown++;}
+                }
+                return {headers:['Gebäudetyp-ID','Gebäudetyp','Organisation','Anzahl','Aktiv','Inaktiv','Status unbekannt','Personal Ist (bekannt)','Ist bekannt bei','Personal Soll (bekannt)','Soll bekannt bei','Ø Ausbaustufe'],
+                    rows:sorted(groups,btName).map(([t,g])=>[t,btName(t),statsOrganization(t),g.n,g.on,g.off,g.unknown,g.pKnown?g.p:null,g.pKnown,g.tKnown?g.target:null,g.tKnown,g.lKnown?Math.round(g.level/g.lKnown*100)/100:null])};
+            }
+            if(kind==='extensions'){
+                const groups=new Map();
+                for(const b of bs)for(const e of Array.isArray(b.extensions)?b.extensions:[]){
+                    const t=Number(b.building_type),id=e.type_id==null?null:Number(e.type_id),name=e.caption??(id==null?'Unbekannt':extName(t,id));
+                    const g=add(groups,t+'|'+(id??name),()=>({t,id,name,n:0,on:0,off:0,unknown:0}));
+                    g.n++;if(e.enabled===true)g.on++;else if(e.enabled===false)g.off++;else g.unknown++;
+                }
+                return {headers:['Gebäudetyp-ID','Gebäudetyp','Erweiterungstyp-ID','Erweiterung','Anzahl','Aktiv','Inaktiv','Status unbekannt'],
+                    rows:[...groups.values()].sort((a,b)=>btName(a.t).localeCompare(btName(b.t),'de')||a.name.localeCompare(b.name,'de',{numeric:true})).map(g=>[g.t,btName(g.t),g.id,g.name,g.n,g.on,g.off,g.unknown])};
+            }
+            const groups=new Map(),bTypes=new Set(),vTypes=new Set();
+            const group=id=>add(groups,id,()=>({b:0,v:0,p:0,pKnown:0,target:0,tKnown:0,ext:0,extKnown:0,bt:new Map(),vt:new Map()}));
+            for(const b of bs){
+                const g=group(cid(b)),t=Number(b.building_type);g.b++;bTypes.add(t);statsCount(g.bt,t);
+                const p=knownNumber(b,['personal_count']),target=knownNumber(b,['personal_count_target']);
+                if(p!=null){g.p+=p;g.pKnown++;}if(target!=null){g.target+=target;g.tKnown++;}
+                if(Array.isArray(b.extensions)){g.ext+=b.extensions.length;g.extKnown++;}
+            }
+            for(const v of vs){const g=group(cid(byId.get(Number(v.building_id)))),t=vehicleType(v);g.v++;vTypes.add(t);statsCount(g.vt,t);}
+            const headers=['Leitstellen-ID','Leitstelle','Gebäude gesamt','Fahrzeuge gesamt','Personal Ist (bekannt)','Ist bekannt bei','Personal Soll (bekannt)','Soll bekannt bei','Erweiterungen (bekannt)'];
+            const bt=[...bTypes].sort((a,b)=>btName(a).localeCompare(btName(b),'de')||a-b);
+            const vt=[...vTypes].sort((a,b)=>vtName(a).localeCompare(vtName(b),'de')||a-b);
+            if(kind==='matrix')headers.push(...bt.map(t=>'Gebäude: '+btName(t)+' ['+t+']'),...vt.map(t=>'Fahrzeug: '+vtName(t)+' ['+t+']'));
+            const rows=sorted(groups,cname).map(([id,g])=>{
+                const r=[id||null,cname(id),g.b,g.v,g.pKnown?g.p:null,g.pKnown,g.tKnown?g.target:null,g.tKnown,g.extKnown?g.ext:null];
+                if(kind==='matrix')r.push(...bt.map(t=>g.bt.get(t)??0),...vt.map(t=>g.vt.get(t)??0));
+                return r;
+            });
+            return {headers,rows};
         }
         statsExport.onclick=()=>{
-            if(!statsSnapshot)return;
-            const escapeCell=v=>{
-                if(v==null)return '';
-                if(typeof v==='number')return String(v).replace('.',',');
-                let text=String(v);if(/^[=+\-@\t\r]/.test(text))text="'"+text;
-                return '"'+text.replace(/"/g,'""')+'"';
-            };
-            const csv=[statsHeaders,...statsSortedRows()].map(r=>r.map(escapeCell).join(';')).join('\r\n');
-            const url=URL.createObjectURL(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'}));
-            const link=el('a');link.href=url;link.download='LSS-Statistik-'+statsView.value+'-'+new Date().toISOString().slice(0,10)+'.csv';document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+            if(!statsSnapshot||!statsFiltered||statsLoading)return;
+            try{
+                const kind=statsExportType.value,{headers,rows}=statsExportData(kind);
+                const escapeCell=v=>{
+                    if(v==null)return '';
+                    if(typeof v==='number')return Number.isFinite(v)?String(v).replace('.',','):'';
+                    let text=String(v);if(/^[=+\-@\t\r]/.test(text))text="'"+text;
+                    return '"'+text.replace(/"/g,'""')+'"';
+                };
+                const csv=[headers,...rows].map(r=>r.map(escapeCell).join(';')).join('\r\n');
+                const url=URL.createObjectURL(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'}));
+                const link=el('a');link.href=url;link.download='LSS-Statistik-'+kind+'-'+new Date().toISOString().slice(0,10)+'.csv';document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+                log('Statistik-CSV: '+fmt(rows.length)+' Datenzeilen exportiert.');
+            }catch(error){log('CSV-Export fehlgeschlagen: '+error.message);}
         };
 
         // ZENTRALE WACHENKONFIGURATION – bestehende Module und Eingaben
@@ -9996,8 +10036,9 @@ const KNOWN_VEHICLES = new Map([
             #nilspe-all-in-one .aio-sharing-log { min-height: 0; max-height: 240px; }
             #nilspe-all-in-one .aio-sharing-log:empty { display: none; }
             #nilspe-all-in-one .aio-stats-charts {
-                display:grid;grid-template-columns:repeat(auto-fit,minmax(350px,1fr));gap:10px;margin:12px 0;
+                display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:12px 0;
             }
+            @media (max-width: 760px) { #nilspe-all-in-one .aio-stats-charts { grid-template-columns: minmax(0,1fr); } }
             #nilspe-all-in-one .aio-stats-chart {border:1px solid #8885;border-radius:5px;padding:12px;min-width:0;}
             #nilspe-all-in-one .aio-stats-chart h3 {font-size:14px;margin:0 0 12px;}
             #nilspe-all-in-one .aio-stats-chart-layout {display:flex;align-items:center;gap:14px;flex-wrap:wrap;}
