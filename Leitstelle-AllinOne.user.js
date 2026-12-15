@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.7
+ // @version      0.6.0-beta.8
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.7';
+    const VERSION = '0.6.0-beta.8';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -1119,6 +1119,10 @@ const KNOWN_VEHICLES = new Map([
             `nilspe.mastermind.templates.${account}`;
 
         const centralKey = `nilspe.allinone.central.${account}`;
+        let settingsWrite = Promise.resolve();
+        let settingsReady = false;
+        const lastTypeKey = `nilspe.allinone.lastType.${account}`;
+        const lastType = String(await GM.getValue(lastTypeKey, ''));
         let centralSettings = await GM.getValue(centralKey, {});
         if (!centralSettings || typeof centralSettings !== 'object' || Array.isArray(centralSettings)) centralSettings = {};
         const centersKey =
@@ -2981,13 +2985,13 @@ const KNOWN_VEHICLES = new Map([
         }
         function setAllExtensions(checked) {
             for (const box of extensionList.querySelectorAll('input[type="checkbox"]')) box.checked = checked;
-            updateExtensionRows(); invalidate();
+            updateExtensionRows(); invalidate(); saveCurrentSettings();
         }
         extensionAll.onclick = () => setAllExtensions(true);
         extensionNone.onclick = () => setAllExtensions(false);
         extensionSort.onclick = () => {
             extensionList.append(...[...extensionList.children].filter(x=>x.dataset.type!=null).sort((a,b)=>Number(a.dataset.type)-Number(b.dataset.type)));
-            updateExtensionRows(); invalidate();
+            updateExtensionRows(); invalidate(); saveCurrentSettings();
         };
 
         let draggedExtension = null;
@@ -3022,6 +3026,7 @@ const KNOWN_VEHICLES = new Map([
                 extensionList.insertBefore(draggedExtension, event.clientY < rect.top + rect.height / 2 ? target : target.nextElementSibling);
                 updateExtensionRows();
                 invalidate();
+                saveCurrentSettings();
             }
             clearExtensionDrag();
         });
@@ -3144,8 +3149,8 @@ const KNOWN_VEHICLES = new Map([
                 handle.addEventListener('dragend',clearExtensionDrag);
                 arrows.append(handle,up,down);
                 line.append(arrows);
-                up.addEventListener('click',updateExtensionRows);
-                down.addEventListener('click',updateExtensionRows);
+                up.addEventListener('click',() => { updateExtensionRows(); saveCurrentSettings(); });
+                down.addEventListener('click',() => { updateExtensionRows(); saveCurrentSettings(); });
                 fragment.append(line);
             }
 
@@ -3292,6 +3297,7 @@ const KNOWN_VEHICLES = new Map([
             remove.onclick = () => {
                 line.remove();
                 invalidate();
+                saveCurrentSettings();
             };
 
             vehicleList.append(line);
@@ -5978,7 +5984,7 @@ const KNOWN_VEHICLES = new Map([
                 const counters = new Map();
                 return chosen.map(building => {
                     const type = Number(building.building_type);
-                    const prefix = centralSettings[type]?.prefix || (type === 11 ? 'BePol' : FALLBACK_BUILDINGS.get(type) ?? `Gebäude ${type}`);
+                    const prefix = (Number(buildingType.value)===type ? centralPrefix.value.trim() : centralSettings[type]?.prefix) || (type === 11 ? 'BePol' : FALLBACK_BUILDINGS.get(type) ?? `Gebäude ${type}`);
                     const number = counters.get(type) ?? start;
                     counters.set(type, number + 1);
                     return { id: Number(building.id), before: building.caption ?? '',
@@ -7272,6 +7278,7 @@ const KNOWN_VEHICLES = new Map([
             GM.setValue(sourceSelectionKey, [...sourceCenterIds]).catch(error => log(String(error)));
             clearRecruitPreview();
             updateSourceCount();
+            saveCurrentSettings();
         }
         function drawSourceCenters() {
             recruitSourceCenters.replaceChildren();
@@ -8705,7 +8712,9 @@ const KNOWN_VEHICLES = new Map([
         const moduleParking = el('div');
         moduleParking.hidden = true;
         const settingsFooter = el('div', 'aio-config-save');
-        settingsFooter.append(row(centralSave, centralLoad));
+        const autoSaveStatus = el('span','aio-muted','Änderungen werden automatisch gespeichert.');
+        const resetSettings = button('Einstellungen dieses Gebäudetyps zurücksetzen','danger');
+        settingsFooter.append(row(autoSaveStatus,resetSettings));
         buildingsPage.replaceChildren(selection, stationPanel, moduleArea, settingsFooter, moduleParking);
         settingsFooter.hidden = true;
         let confirmedActions = new Set();
@@ -8726,6 +8735,7 @@ const KNOWN_VEHICLES = new Map([
                 selectionDirty = true;
                 selectionStatus.textContent = 'Auswahl geändert – bitte übernehmen.';
                 invalidate();
+                saveCurrentSettings();
             };
             selectionGrid.append(field(label, box));
         }
@@ -8777,7 +8787,7 @@ const KNOWN_VEHICLES = new Map([
             moduleParking.append(...sections.filter(section => !visible.includes(section)).map(section => section.details), toolsFeedback);
             moduleArea.replaceChildren(...visible.map(section => section.details));
             if ([...confirmedActions].some(id => manualBuildingIds.has(id))) moduleArea.append(toolsFeedback);
-            settingsFooter.hidden = !visible.length;
+            settingsFooter.hidden = !buildingType.value;
             if (vehiclePhaseIds.some(id=>confirmedActions.has(id))) {
                 populateVehicleCatalog();
                 void discoverCurrentVehicleCatalog();
@@ -8816,12 +8826,13 @@ const KNOWN_VEHICLES = new Map([
                 ? `${confirmedActions.size} Module ausgewählt.` : 'Keine Module ausgewählt.';
             renderConfirmedModules();
             updateQueuedModules();
+            saveCurrentSettings();
         };
         function syncConfigurationSelection() {
             for (const [id, box] of actionBoxes) {
                 const selected = id === 'recruit' ? recruitEnabled.checked : queuedCorePhases.has(id) || queuedManualModules.has(id);
                 if (id === 'recruit') recruitAdd.textContent = selected ? 'Aus Gesamtlauf entfernen' : 'Zum Gesamtlauf';
-                if (!selectionDirty) box.checked = selected;
+                // Modulauswahl ist unabhängig von der Freigabe zum Gesamtlauf.
                 const core = coreModuleControls.get(id);
                 const manual = manualModules.get(id);
                 const add = core?.add ?? manual?.add;
@@ -8834,6 +8845,77 @@ const KNOWN_VEHICLES = new Map([
         // Sichtbare Personalwerte und gespeicherte Werte synchron halten.
         toolsStaffTarget.addEventListener('input', () => { centralStaff.value = toolsStaffTarget.value; });
         toolsAutomatic.addEventListener('change', () => { centralHiring.checked = toolsAutomatic.checked; });
+        const perTypeControls = {
+            toolsName, toolsMoveName, toolsTargetCenter, toolsStart, toolsDigits,
+            toolsDeleteStart, toolsDeleteEvery, vehicleDeleteType, vehicleKeep,
+            vehicleEveryStation, vehicleStatusType, vehicleStatusTarget, vehicleStatusKeep,
+            trailerType, towType, recruitMode, recruitEducation, recruitTarget,
+            recruitPoliceReserve, recruitBepoReserve, recruitSourceScope, recruitExcludeSources
+        };
+        const perTypeDefaults = {
+            toolsName:'', toolsMoveName:'', toolsTargetCenter:'', toolsStart:'1', toolsDigits:'3',
+            toolsDeleteStart:'1', toolsDeleteEvery:'1', vehicleDeleteType:'', vehicleKeep:'0',
+            vehicleEveryStation:'1', vehicleStatusType:'', vehicleStatusTarget:'6', vehicleStatusKeep:'0',
+            trailerType:'', towType:'', recruitMode:'untrained', recruitEducation:'zugfuehrer',
+            recruitPoliceReserve:'36', recruitBepoReserve:'244', recruitSourceScope:'all', recruitExcludeSources:''
+        };
+        function writeCentralSettings() {
+            const snapshot = JSON.parse(JSON.stringify(centralSettings));
+            settingsWrite = settingsWrite.catch(()=>{}).then(()=>GM.setValue(centralKey,snapshot));
+            settingsWrite.catch(error => {
+                autoSaveStatus.textContent = 'Speichern fehlgeschlagen: '+error.message;
+                log('Automatische Speicherung fehlgeschlagen: '+error);
+            });
+        }
+        function saveCurrentSettings() {
+            if (!settingsReady || !buildingType.value) return;
+            const key = buildingType.value;
+            // Rohwerte speichern, auch wenn eine Eingabe während der Bearbeitung
+            // noch ungültig ist. Die bestehende Startvalidierung bleibt maßgeblich.
+            const rawNumber = control => control.value === '' ? null : Number(control.value);
+            const vehicles = [...vehicleList.children].map(line => {
+                const [type,mode] = line.querySelectorAll('select');
+                const [count,max,crew] = line.querySelectorAll('input[type="number"]');
+                if (!type?.value) return null;
+                if ([count,max,crew].every(x=>x.value==='') && mode.value==='add') return null;
+                return {type:Number(type.value), name:type.selectedOptions[0]?.textContent,
+                    count:rawNumber(count),max:rawNumber(max),crew:rawNumber(crew),crewMode:mode.value};
+            }).filter(Boolean);
+            const extensions = [...extensionList.children].filter(x=>x.dataset.type!=null).map(line=>({
+                type:Number(line.dataset.type),name:extName(key,Number(line.dataset.type)),
+                buy:line.querySelector('input[type="checkbox"]').checked,enabled:stateFrom(line.querySelector('select'))
+            }));
+            centralSettings[key] = {...centralSettings[key],type:Number(key),
+                prefix:centralPrefix.value.trim(),staff:rawNumber(toolsStaffTarget),hiring:toolsAutomatic.checked,
+                level:rawNumber(targetLevel),enabled:stateFrom(buildingState),vehicles,extensions,
+                modules:[...actionBoxes].filter(([,box])=>box.checked).map(([id])=>id),
+                tools:Object.fromEntries(Object.entries(perTypeControls).map(([name,node])=>[name,node.value])),
+                sourceCenters:[...sourceCenterIds]};
+            autoSaveStatus.textContent = 'Änderungen werden automatisch gespeichert.';
+            writeCentralSettings();
+        }
+        function restoreTypePreferences() {
+            const key = buildingType.value;
+            const cfg = centralSettings[key];
+            for (const [name,node] of Object.entries(perTypeControls)) {
+                const value = String(cfg?.tools?.[name] ?? (name==='recruitTarget' ? (key==='11'?'110':'36') : perTypeDefaults[name] ?? ''));
+                if (node.tagName !== 'SELECT' || [...node.options].some(x=>x.value===value)) node.value = value;
+                else if (node.options.length) node.selectedIndex = 0;
+            }
+            if (key==='6') recruitMode.value='untrained';
+            recruitEducation.disabled = recruitMode.value !== 'trained';
+            sourceCenterIds.clear();
+            for (const id of cfg?.sourceCenters ?? []) sourceCenterIds.add(Number(id));
+            drawSourceCenters();
+            for (const [id,box] of actionBoxes) box.checked = (cfg?.modules ?? []).includes(id) && (id!=='recruit'||['6','11'].includes(key));
+        }
+        resetSettings.onclick = () => {
+            if (busy || orchestrating || !buildingType.value) return;
+            if (!window.confirm('Alle gespeicherten Einstellungen für diesen Gebäudetyp zurücksetzen?')) return;
+            delete centralSettings[buildingType.value];
+            writeCentralSettings();
+            buildingType.dispatchEvent(new Event('change'));
+        };
         buildingType.addEventListener('change', () => {
             confirmedActions.clear();
             recruitEnabled.checked = false;
@@ -8843,10 +8925,12 @@ const KNOWN_VEHICLES = new Map([
                 queuedCorePhases.delete(id);
                 queuedManualModules.delete(id);
             }
-            selectionDirty = false;
-            selectionStatus.textContent = 'Module auswählen und Auswahl übernehmen.';
+            restoreTypePreferences();
+            selectionDirty = [...actionBoxes.values()].some(box=>box.checked);
+            selectionStatus.textContent = selectionDirty ? 'Letzte Modulauswahl geladen – bitte übernehmen.' : 'Module auswählen und Auswahl übernehmen.';
             renderConfirmedModules();
             updateQueuedModules();
+            if (settingsReady) GM.setValue(lastTypeKey,buildingType.value).catch(error=>log(String(error)));
         });
         syncRecruitType();
         renderConfirmedModules();
@@ -8863,6 +8947,7 @@ const KNOWN_VEHICLES = new Map([
             invalidate();
         });
         buildingsPage.addEventListener('input', event => {
+            if (moduleArea.contains(event.target) && event.target!==sourceSearch && event.target!==vehicleSearch) saveCurrentSettings();
             if (event.target !== stationSearch) invalidate();
             if (moduleArea.contains(event.target)) {
                 clearToolPreview();
@@ -8873,6 +8958,7 @@ const KNOWN_VEHICLES = new Map([
             }
         });
         buildingsPage.addEventListener('change', event => {
+            if (moduleArea.contains(event.target)) saveCurrentSettings();
             if (![...actionBoxes.values()].includes(event.target)) invalidate();
             if (moduleArea.contains(event.target)) {
                 clearToolPreview();
@@ -9122,6 +9208,7 @@ const KNOWN_VEHICLES = new Map([
                 }
 
                 control.addEventListener('change', () => {
+                    if (Object.values(perTypeControls).includes(control) || [toolsStaffTarget,toolsAutomatic,recruitType].includes(control)) return;
                     const values = {};
 
                     for (const [name, node] of Object.entries(
@@ -9144,8 +9231,17 @@ const KNOWN_VEHICLES = new Map([
             syncRecruitType();
             drawSourceCenters();
             drawStations();
-            if (buildingType.value && centralSettings[buildingType.value]) applyCentralSettings();
-            else drawExtensions();
+            if (lastType && [...buildingType.options].some(option=>option.value===lastType)) buildingType.value=lastType;
+            if (buildingType.value) {
+                applyCentralSettings();
+                syncRecruitType();
+                restoreTypePreferences();
+                selectionDirty=[...actionBoxes.values()].some(box=>box.checked);
+                selectionStatus.textContent=selectionDirty?'Letzte Modulauswahl geladen – bitte übernehmen.':'Module auswählen und Auswahl übernehmen.';
+                drawStations();
+                renderConfirmedModules();
+            } else drawExtensions();
+            settingsReady=true;
             drawSummary();
 
             clearLog();
