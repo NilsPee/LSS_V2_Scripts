@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.5.21
+ // @version      0.6.0-beta.1
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.5.21';
+    const VERSION = '0.6.0-beta.1';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -63,7 +63,7 @@
         {
             id: 'plan', title: 'Planung',
             tabs: [
-                ['templates', 'Vorlagen'],
+                ['templates', 'Zentrale Einstellungen'],
                 ['run', 'Ablauf']
             ]
         }
@@ -1032,6 +1032,9 @@
         const templatesKey =
             `nilspe.mastermind.templates.${account}`;
 
+        const centralKey = `nilspe.allinone.central.${account}`;
+        let centralSettings = await GM.getValue(centralKey, {});
+        if (!centralSettings || typeof centralSettings !== 'object' || Array.isArray(centralSettings)) centralSettings = {};
         const centersKey =
             `nilspe.allinone.centers.${account}`;
 
@@ -2849,7 +2852,7 @@
 
             invalidate();
             drawStations();
-            drawExtensions();
+            applyCentralSettings();
         };
 
         // =================================================
@@ -2923,8 +2926,9 @@
             const fragment =
                 document.createDocumentFragment();
 
-            for (const [id, name] of [...choices].sort(
-                (a, b) => a[0] - b[0]
+            const rank = new Map(saved.map((rule, index) => [Number(rule.type), index]));
+            for (const [id, name] of [...choices].sort((a, b) =>
+                (rank.get(a[0]) ?? Infinity) - (rank.get(b[0]) ?? Infinity) || a[0] - b[0]
             )) {
                 const old = saved.find(
                     item => Number(item.type) === id
@@ -2966,7 +2970,19 @@
                     buyLabel,
                     field('Status', enabled)
                 );
-
+                const up = button('↑');
+                const down = button('↓');
+                up.title = 'Erweiterung nach oben verschieben';
+                down.title = 'Erweiterung nach unten verschieben';
+                up.onclick = () => {
+                    if (line.previousElementSibling) extensionList.insertBefore(line, line.previousElementSibling);
+                    invalidate();
+                };
+                down.onclick = () => {
+                    if (line.nextElementSibling) extensionList.insertBefore(line.nextElementSibling, line);
+                    invalidate();
+                };
+                line.append(row(up, down));
                 fragment.append(line);
             }
 
@@ -3121,6 +3137,47 @@
             )
         );
 
+        const centralPrefix = input('text', 'z. B. BePol');
+        const centralStaff = input('number', 'Unverändert');
+        const centralHiring = input('checkbox');
+        const centralSave = button('Gebäudetyp-Einstellungen speichern', 'success');
+        const centralLoad = button('Gespeicherte Einstellungen laden');
+        const centralTypeLabel = el('p', 'aio-muted');
+        templatesPage.prepend(panel('Zentrale Einstellungen je Gebäudetyp',
+            'Gebäudetyp unter Wachen auswählen, Ausbau, Erweiterungen und Fahrzeug-Sollwerte in den jeweiligen Modulen bearbeiten und hier speichern.'),
+            centralTypeLabel, row(field('Namenspräfix', centralPrefix),
+            field('Personal-Soll', centralStaff), field('Automatische Werbung', centralHiring)), row(centralSave, centralLoad));
+        function applyCentralSettings() {
+            const type = buildingType.value;
+            const cfg = centralSettings[type];
+            centralTypeLabel.textContent = `Gebäudetyp: ${buildingType.selectedOptions[0]?.textContent ?? '–'}`;
+            centralPrefix.value = cfg?.prefix ?? (type === '11' ? 'BePol' : FALLBACK_BUILDINGS.get(Number(type)) ?? '');
+            centralStaff.value = cfg?.staff ?? '';
+            centralHiring.checked = Boolean(cfg?.hiring);
+            targetLevel.value = cfg?.level ?? '';
+            buildingState.value = stateTo(cfg?.enabled);
+            vehicleList.replaceChildren();
+            for (const rule of cfg?.vehicles ?? []) addVehicleRow(rule);
+            drawExtensions(cfg?.extensions ?? []);
+            toolsStaffTarget.value = cfg?.staff ?? '';
+            toolsAutomatic.checked = Boolean(cfg?.hiring);
+            clearToolPreview();
+            invalidate();
+        }
+        centralLoad.onclick = applyCentralSettings;
+        centralSave.onclick = async () => {
+            try {
+                const cfg = {...readTemplate(), prefix: centralPrefix.value.trim(), staff: numeric(centralStaff), hiring: centralHiring.checked};
+                const next = {...centralSettings, [cfg.type]: cfg};
+                await GM.setValue(centralKey, next);
+                centralSettings = next;
+                toolsStaffTarget.value = cfg.staff ?? '';
+                toolsAutomatic.checked = cfg.hiring;
+                invalidate();
+                clearToolPreview();
+                log('Gebäudetyp-Einstellungen gespeichert.');
+            } catch (error) { moduleError('Zentrale Einstellungen', 'Speichern', error); }
+        };
         function refreshTemplatePicker(chosen = '') {
             templatePicker.replaceChildren();
 
@@ -4311,17 +4368,16 @@
                     level = await liveLevel(id);
                 }
 
-                while (level < job.level) {
+                if (level < job.level) {
                     check();
 
-                    const previous = level;
-                    const expected = previous + 1;
+                    const expected = job.level;
 
                     await act(
                         `Ausbaustufe ${expected} kaufen`,
                         () => postCredit(
                             `/buildings/${id}/expand_do/credits` +
-                            `?level=${previous}`,
+                            `?level=${expected - 1}`,
                             'get'
                         )
                     );
@@ -5403,7 +5459,8 @@
         ]);
         const toolsMovePreview = button('Verschieben: Vorschau');
         const toolsMoveRun = button('Verschieben', 'primary');
-        const toolsName = input('text', 'Neuer Name');
+        const toolsName = input('text', 'z. B. Berlin');
+        const toolsMoveName = input('text', 'Teil des Wachennamens');
         const toolsStart = input('number', '1');
         const toolsDigits = input('number', '3');
         const toolsRenamePreview = button('Umbenennen: Vorschau');
@@ -5433,6 +5490,7 @@
             panel('Verschieben', 'Zuordnung zur Ziel-Leitstelle ändern.'),
             row(
                 field('Ziel-Leitstelle', toolsTargetCenter),
+                field('Namensfilter (leer: ausgewählte Wachen)', toolsMoveName),
                 toolsMovePreview,
                 toolsMoveRun
             ),
@@ -5440,7 +5498,7 @@
                 'Name mit fortlaufender Nummer; Reihenfolge nach Gebäude-ID.'
             ),
             row(
-                field('Namensstamm', toolsName),
+                field('Orts-/Namenszusatz', toolsName),
                 field('Startnummer', toolsStart),
                 field('Stellen', toolsDigits),
                 toolsRenamePreview,
@@ -5672,7 +5730,11 @@
         }
 
         function toolPlan(kind) {
-            const chosen = selectedToolBuildings();
+            const query = toolsMoveName.value.trim().toLocaleLowerCase('de');
+            if (kind === 'move' && query && !selectedCenters.size) throw new Error('Zuerst Quell-Leitstellen auswählen.');
+            const chosen = kind === 'move' && query
+                ? buildings.filter(b => selectedCenters.has(centerId(b)) && Number(b.building_type) !== 7 && String(b.caption ?? '').toLocaleLowerCase('de').includes(query)).sort((a,b) => Number(a.id)-Number(b.id))
+                : selectedToolBuildings();
 
             if (!chosen.length) {
                 throw new Error('Im Tab Gebäude erst Wachen auswählen.');
@@ -5699,16 +5761,20 @@
                 const start = Number(toolsStart.value);
                 const digits = Number(toolsDigits.value);
 
-                if (!stem || !Number.isSafeInteger(start) || start < 0 ||
+                if (!Number.isSafeInteger(start) || start < 0 ||
                     !Number.isSafeInteger(digits) || digits < 1 || digits > 8) {
                     throw new Error('Namensstamm, Startnummer und Stellen prüfen.');
                 }
 
-                return chosen.map((building, index) => ({
-                    id: Number(building.id),
-                    before: building.caption ?? '',
-                    after: `${stem} ${String(start + index).padStart(digits, '0')}`
-                })).filter(item => item.before !== item.after);
+                const counters = new Map();
+                return chosen.map(building => {
+                    const type = Number(building.building_type);
+                    const prefix = centralSettings[type]?.prefix || (type === 11 ? 'BePol' : FALLBACK_BUILDINGS.get(type) ?? `Gebäude ${type}`);
+                    const number = counters.get(type) ?? start;
+                    counters.set(type, number + 1);
+                    return { id: Number(building.id), before: building.caption ?? '',
+                        after: [prefix, stem, String(number).padStart(digits, '0')].filter(Boolean).join(' ') };
+                }).filter(item => item.before !== item.after);
             }
 
             if (kind === 'staff') {
@@ -6223,12 +6289,6 @@
                 await loadVehicles(true);
                 const plan = vehicleDeletePlan();
 
-                if (plan.length > 100) {
-                    throw new Error(
-                        'Höchstens 100 Fahrzeuge auf einmal löschen. ' +
-                        'Bitte Auswahl eingrenzen.'
-                    );
-                }
 
                 vehicleDeleteList.textContent = plan.map(item =>
                     `${item.id}: ${item.name} · ${item.station}`
@@ -6267,6 +6327,7 @@
                 return;
             }
 
+            if (!window.confirm(`${fmt(plan.length)} Fahrzeuge endgültig löschen?\nDiese Aktion kann nicht rückgängig gemacht werden.`)) return;
             clearVehicleDeletePreview();
             cancelled = false;
             setBusy(true, true);
@@ -6974,8 +7035,28 @@
         const recruitBepoReserve = input('number', '244');
         const recruitSourceScope = select([
             ['all', 'Alle Leitstellen'],
-            ['selected', 'Nur ausgewählte Leitstellen']
+            ['selected', 'Nur ausgewählte Ziel-Leitstellen'],
+            ['custom', 'Eigene Quell-Leitstellen']
         ]);
+        const recruitSourceCenters = el('div', 'aio-scroll');
+        const sourceSelectionKey = `nilspe.allinone.sourceCenters.${account}`;
+        const storedSourceCenters = await GM.getValue(sourceSelectionKey, []);
+        const sourceCenterIds = new Set(Array.isArray(storedSourceCenters) ? storedSourceCenters.map(Number) : []);
+        function drawSourceCenters() {
+            recruitSourceCenters.replaceChildren();
+            for (const center of centers) {
+                const box = input('checkbox');
+                const id = Number(center.id);
+                box.checked = sourceCenterIds.has(id);
+                box.onchange = () => {
+                    if (box.checked) sourceCenterIds.add(id); else sourceCenterIds.delete(id);
+                    GM.setValue(sourceSelectionKey, [...sourceCenterIds]).catch(error => log(String(error)));
+                    clearRecruitPreview();
+                    invalidate();
+                };
+                recruitSourceCenters.append(row(field(center.caption ?? String(id), box)));
+            }
+        }
         const recruitExcludeSources = input(
             'text', 'Quellwachen-IDs, mit Komma getrennt'
         );
@@ -7031,6 +7112,8 @@
                 field('Quell-Leitstellen', recruitSourceScope),
                 field('Quellwachen ausschließen', recruitExcludeSources)
             ),
+            panel('Eigene Quell-Leitstellen', 'Eine oder mehrere auswählen und oben Eigene Quell-Leitstellen einstellen.'),
+            recruitSourceCenters,
             row(recruitPreview, recruitRun, recruitAdd),
             recruitStatus,
             recruitList
@@ -7080,8 +7163,10 @@
                 throw new Error('Ausbildungsmodus ist nur für BePo verfügbar.');
             }
 
+            if (recruitSourceScope.value === 'custom' && !centers.some(c => sourceCenterIds.has(Number(c.id)))) throw new Error('Mindestens eine gültige Quell-Leitstelle auswählen.');
             return {
                 type, mode, target, policeReserve, bepoReserve,
+                sourceCenters: [...sourceCenterIds].sort((a,b) => a-b),
                 education: recruitEducation.value,
                 sourceScope: recruitSourceScope.value,
                 excludedSources: recruitExcludeSources.value
@@ -7227,6 +7312,7 @@
                 .filter(item => !excludedSources.has(Number(item.id)))
                 .filter(item => config.sourceScope !== 'selected' ||
                     selectedCenters.has(centerId(item)))
+                .filter(item => config.sourceScope !== 'custom' || config.sourceCenters.includes(centerId(item)))
                 .map(item => ({
                     id: Number(item.id),
                     type: Number(item.building_type),
@@ -7824,7 +7910,7 @@
 
         function totalSettingsSignature() {
             const controls = [
-                toolsTargetCenter, toolsName, toolsStart, toolsDigits,
+                toolsTargetCenter, toolsMoveName, toolsName, toolsStart, toolsDigits,
                 toolsStaffTarget, toolsAutomatic, toolsDeleteStart,
                 toolsDeleteEvery, vehicleDeleteType, vehicleKeep,
                 vehicleEveryStation, vehicleStatusType, vehicleStatusTarget,
@@ -7842,6 +7928,7 @@
                 template: queuedCorePhases.size ? readTemplate() : null,
                 controls: controls.map(node => node.type === 'checkbox'
                     ? node.checked : node.value),
+                sourceCenters: [...sourceCenterIds].sort((a,b) => a-b),
                 quick: queuedManualModules.has('quickSettings')
                     ? quickChanges() : null
             });
@@ -8483,6 +8570,7 @@
             const toolPreferences =
                 await GM.getValue(toolsPreferencesKey, {});
             const preferenceControls = {
+                toolsMoveName,
                 toolsName,
                 toolsStart,
                 toolsDigits,
@@ -8552,8 +8640,10 @@
             recruitEducation.disabled = recruitMode.value !== 'trained';
             updateQueuedModules();
             drawCenters();
+            drawSourceCenters();
             drawStations();
-            drawExtensions();
+            if (buildingType.value && centralSettings[buildingType.value]) applyCentralSettings();
+            else drawExtensions();
             drawSummary();
 
             clearLog();
