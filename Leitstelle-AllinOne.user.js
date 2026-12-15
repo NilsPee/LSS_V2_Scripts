@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.1
+ // @version      0.6.0-beta.2
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.1';
+    const VERSION = '0.6.0-beta.2';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -43,17 +43,14 @@
         {
             id: 'buildings', title: 'Wachen',
             tabs: [
-                ['buildings', 'Auswahl & Ausbau'],
-                ['buildingTools', 'Wachen-Aktionen'],
-                ['extensions', 'Erweiterungen']
+                ['buildings', 'Wachenkonfiguration'],
+                ['buildingTools', 'Wachen-Aktionen']
             ]
         },
         {
             id: 'vehicles', title: 'Fahrzeuge',
             tabs: [
-                ['vehicles', 'Kauf & Personal'],
-                ['vehicleTools', 'Fahrzeug-Aktionen'],
-                ['trailers', 'Anhänger']
+                ['vehicleTools', 'Fahrzeug-Aktionen']
             ]
         },
         {
@@ -63,7 +60,7 @@
         {
             id: 'plan', title: 'Planung',
             tabs: [
-                ['templates', 'Zentrale Einstellungen'],
+                ['templates', 'Alte Vorlagen'],
                 ['run', 'Ablauf']
             ]
         }
@@ -1814,7 +1811,16 @@
             }
         }
 
+        // Alte interne Seiten bleiben als Referenzen für bestehende Module erhalten.
+        for (const id of ['extensions', 'vehicles', 'trailers']) {
+            const node = el('div', 'aio-page');
+            node.hidden = true;
+            content.append(node);
+            pages.set(id, node);
+        }
+
         function showTab(id) {
+            if (['extensions', 'vehicles', 'trailers'].includes(id)) id = 'buildings';
             const group = TAB_GROUPS.find(item =>
                 item.tabs.some(([tabId]) => tabId === id)
             );
@@ -3493,6 +3499,7 @@
             queuedModulesText.textContent = names.length
                 ? `Im Gesamtlauf: ${names.join(' · ')}`
                 : 'Noch keine Module hinzugefügt.';
+            if (typeof syncConfigurationSelection === 'function') syncConfigurationSelection();
             invalidate();
         }
 
@@ -8381,6 +8388,114 @@
             eta.hidden = bar.hidden;
         }
 
+        // ZENTRALE WACHENKONFIGURATION – bestehende Module und Eingaben
+        // werden lediglich umgeordnet, nicht neu implementiert.
+        function configurationSection(title, ids, nodes, manualId = null) {
+            const details = el('details', 'aio-config-section');
+            const head = el('summary', 'aio-config-summary');
+            const label = el('strong', '', title);
+            const state = el('span', 'aio-muted', '');
+            head.append(label, state);
+            const body = el('div', 'aio-config-body');
+            body.append(...nodes);
+            details.append(head, body);
+            const active = () => ids.some(id => queuedCorePhases.has(id)) ||
+                (manualId && queuedManualModules.has(manualId));
+            return {details, state, active, body};
+        }
+        const typeField = buildingType.closest('label');
+        const levelField = targetLevel.closest('label');
+        const statusField = buildingState.closest('label');
+        const existingCoreNodes = id => {
+            const c = coreModuleControls.get(id);
+            const actions = c.preview.parentElement;
+            return [actions.previousElementSibling, actions, actions.nextElementSibling];
+        };
+        const selection = el('section', 'aio-config-selection');
+        selection.append(panel('Wachentyp & Aktionen',
+            'Leitstellen zuerst auswählen. Danach Wachentyp und gewünschte Aktionen wählen. Gespeicherte Werte sind unabhängig vom Gesamtlauf.'),
+            row(typeField));
+        const selectionGrid = el('div', 'aio-config-grid');
+        selection.append(selectionGrid);
+        const savedSettings = el('section', 'aio-config-save');
+        savedSettings.append(centralTypeLabel, row(field('Namenspräfix', centralPrefix),
+            field('Personal-Soll', centralStaff), field('Automatische Werbung', centralHiring)),
+            row(centralSave, centralLoad));
+        // Die Einstellungen für Wachenpersonal bleiben mit der bisherigen
+        // manuellen Aktion verknüpft; keine zweite Ausführungslogik.
+        const sections = [
+            configurationSection('Ausbaustufen', ['level'], [row(levelField), ...existingCoreNodes('level')]),
+            configurationSection('Gebäudestatus', ['state'], [row(statusField), ...existingCoreNodes('state')]),
+            configurationSection('Erweiterungen', ['extensions'], [...extensionsPage.children]),
+            configurationSection('Fahrzeuge & Besatzung', ['vehicle','max','crew'], [...vehiclesPage.children]),
+            configurationSection('Anhängerzuweisung', [], [...trailerPage.children], 'trailer')
+        ];
+        // Vorlagen bleiben als Import-/Kompatibilitätsansicht verfügbar.
+        const oldCentralHeading = templatesPage.firstElementChild;
+        // Die alten Container sind nach dem Verschieben leer; nur die
+        // ursprüngliche Überschrift entfernen.
+        if (oldCentralHeading?.textContent.includes('Zentrale Einstellungen je Gebäudetyp')) oldCentralHeading.remove();
+        const oldTemplateIntro = templatesPage.querySelector('h2');
+        if (oldTemplateIntro) oldTemplateIntro.textContent = 'Alte Vorlagen importieren / verwalten';
+        buildingsPage.replaceChildren(selection, savedSettings, stationPanel, ...sections.map(x => x.details));
+        const actionNames = new Map([
+            ['level','Ausbaustufen'], ['extensions','Erweiterungen'], ['state','Gebäudestatus'],
+            ['vehicle','Fahrzeuge kaufen'], ['max','Maximalpersonal'], ['crew','Personal zuweisen'],
+            ['tool:staff','Wachenpersonal'], ['trailer','Anhängerzuweisung']
+        ]);
+        const actionBoxes = new Map();
+        for (const [id, label] of actionNames) {
+            const box = input('checkbox');
+            actionBoxes.set(id, box);
+            const manual = id === 'trailer' || id === 'tool:staff';
+            box.onchange = () => {
+                const queue = manual ? queuedManualModules : queuedCorePhases;
+                if (box.checked) queue.add(id); else queue.delete(id);
+                updateQueuedModules();
+            };
+            selectionGrid.append(field(label, box));
+        }
+        const staffPanel = configurationSection('Wachenpersonal ausführen', [], [
+            panel('Wachenpersonal', 'Die gespeicherten Werte werden für die bisherige Wachenpersonal-Aktion verwendet.'),
+            row(button('Wachenpersonal konfigurieren'))
+        ], 'tool:staff');
+        // Die vorhandenen Felder und Buttons bleiben dieselben Objekte.
+        // Status / Vorschau des manuellen Moduls bleiben in Wachen-Aktionen sichtbar.
+        staffPanel.body.querySelector('button').onclick = () => showTab('buildingTools');
+        buildingsPage.insertBefore(staffPanel.details, sections[0].details);
+        sections.push(staffPanel);
+        function syncConfigurationSelection() {
+            for (const [id, box] of actionBoxes) {
+                box.checked = queuedCorePhases.has(id) || queuedManualModules.has(id);
+                const core = coreModuleControls.get(id);
+                const manual = manualModules.get(id);
+                const add = core?.add ?? manual?.add;
+                if (add) add.textContent = box.checked ? 'Aus Gesamtlauf entfernen' : 'Zum Gesamtlauf';
+            }
+            for (const section of sections) {
+                const active = Boolean(section.active());
+                section.details.open = active;
+                section.state.textContent = active ? 'Im Gesamtlauf' : 'Nicht ausgewählt';
+            }
+        }
+        // Direktes Ändern der zentralen Personalwerte muss auch die
+        // Vorschau der bestehenden Wachenpersonal-Aktion ungültig machen.
+        centralStaff.addEventListener('input', () => {
+            toolsStaffTarget.value = centralStaff.value;
+            clearToolPreview();
+            invalidate();
+        });
+        centralHiring.addEventListener('change', () => {
+            toolsAutomatic.checked = centralHiring.checked;
+            clearToolPreview();
+            invalidate();
+        });
+        buildingsPage.addEventListener('input', event => {
+            if (event.target !== stationSearch) invalidate();
+        });
+        buildingsPage.addEventListener('change', event => {
+            if (![...actionBoxes.values()].includes(event.target)) invalidate();
+        });
         // INITIALISIERUNG
         // =================================================
 
@@ -8700,6 +8815,35 @@
                 box-sizing: border-box;
             }
 
+            #nilspe-all-in-one .aio-config-selection,
+            #nilspe-all-in-one .aio-config-save,
+            #nilspe-all-in-one .aio-config-section {
+                border: 1px solid #8885;
+                border-radius: 6px;
+                padding: 12px 16px;
+                margin: 10px 0;
+            }
+            #nilspe-all-in-one .aio-config-grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+                gap: 8px 18px;
+            }
+            #nilspe-all-in-one .aio-config-grid .aio-field {
+                display: flex;
+                flex-direction: row-reverse;
+                justify-content: flex-end;
+                align-items: center;
+                gap: 8px;
+            }
+            #nilspe-all-in-one .aio-config-summary {
+                cursor: pointer;
+                padding: 5px 0;
+            }
+            #nilspe-all-in-one .aio-config-summary span {
+                float: right;
+                font-size: 12px;
+            }
+            #nilspe-all-in-one .aio-config-body { padding-top: 12px; }
             #nilspe-all-in-one .aio-header {
                 display: flex;
                 align-items: flex-start;
