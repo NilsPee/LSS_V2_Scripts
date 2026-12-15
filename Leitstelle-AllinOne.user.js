@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.11
+ // @version      0.6.0-beta.12
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.11';
+    const VERSION = '0.6.0-beta.12';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -3717,6 +3717,7 @@ const KNOWN_VEHICLES = new Map([
                 ? `Im Gesamtlauf: ${names.join(' · ')}`
                 : 'Noch keine Module hinzugefügt.';
             if (typeof syncConfigurationSelection === 'function') syncConfigurationSelection();
+            drawSummary();
             invalidate();
         }
 
@@ -3795,9 +3796,8 @@ const KNOWN_VEHICLES = new Map([
                             'Nicht gewählt'
                     ],
                     [
-                        'Vorlage',
-                        templateName.value ||
-                            'Ohne Namen'
+                        'Module im Gesamtlauf',
+                        queuedCorePhases.size + queuedManualModules.size + Number(recruitEnabled.checked)
                     ]
                 ]
             ) {
