@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.10
+ // @version      0.6.0-beta.11
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.10';
+    const VERSION = '0.6.0-beta.11';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -2257,8 +2257,16 @@ const KNOWN_VEHICLES = new Map([
 
         const centerList = el(
             'div',
-            'aio-list aio-center-list'
+            'aio-list aio-quick-scroll aio-center-list'
         );
+        const centerTable = el('table', 'aio-quick-table aio-center-table');
+        const centerHead = el('thead');
+        const centerHeading = el('tr');
+        centerHeading.append(el('th','','Auswahl'),el('th','','Leitstelle'));
+        centerHead.append(centerHeading);
+        const centerBody = el('tbody');
+        centerTable.append(centerHead,centerBody);
+        centerList.append(centerTable);
 
         centersPage.append(
             centerSearch,
@@ -2335,9 +2343,13 @@ const KNOWN_VEHICLES = new Map([
 
             for (const center of matches) {
                 const id = Number(center.id);
-                const label = el('label', 'aio-check');
+                const tr = el('tr');
+                const checkCell = el('td');
+                const nameCell = el('td');
                 const checkbox = input('checkbox');
 
+                checkbox.setAttribute('aria-label', `${center.caption} (${id}) auswählen`);
+                checkbox.disabled = busy;
                 checkbox.checked =
                     selectedCenters.has(id);
 
@@ -2358,19 +2370,16 @@ const KNOWN_VEHICLES = new Map([
                     await saveCenters();
                 };
 
-                label.append(
-                    checkbox,
-                    el(
-                        'span',
-                        '',
-                        `${center.caption} (${id})`
-                    )
-                );
-
-                fragment.append(label);
+                checkCell.append(checkbox);
+                nameCell.textContent = `${center.caption} (${id})`;
+                nameCell.addEventListener('click', () => {
+                    if (!checkbox.disabled && !busy && !orchestrating) checkbox.click();
+                });
+                tr.append(checkCell,nameCell);
+                fragment.append(tr);
             }
 
-            centerList.replaceChildren(fragment);
+            centerBody.replaceChildren(fragment);
 
             centerCount.textContent =
                 `${selectedCenters.size} von ` +
@@ -2425,7 +2434,7 @@ const KNOWN_VEHICLES = new Map([
         const quickProgress = el('div', 'aio-preview-progress');
         const quickFill = el('div', 'aio-preview-fill');
         const quickRows = new Map();
-        const quickPreviewList = el('pre', 'aio-log');
+        const quickPreviewList = el('pre', 'aio-log aio-quick-preview-log');
         let quickSnapshot = null;
         let quickBusy = false;
 
@@ -9508,8 +9517,13 @@ const KNOWN_VEHICLES = new Map([
             }
 
             #nilspe-all-in-one .aio-center-list {
-                max-height: min(60vh, 620px);
+                max-height: min(65vh, 680px);
             }
+            #nilspe-all-in-one .aio-center-table th:first-child,
+            #nilspe-all-in-one .aio-center-table td:first-child { width: 84px; text-align: center; }
+            #nilspe-all-in-one .aio-center-table td:nth-child(2) { cursor: pointer; }
+            #nilspe-all-in-one .aio-quick-preview-log { min-height: 0; max-height: 240px; padding: 8px 10px; margin: 8px 0; }
+            #nilspe-all-in-one .aio-quick-preview-log:empty { display: none; }
 
             #nilspe-all-in-one .aio-quick-scroll {
                 max-height: min(65vh, 680px);
