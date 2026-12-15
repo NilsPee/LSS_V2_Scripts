@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.6
+ // @version      0.6.0-beta.7
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.6';
+    const VERSION = '0.6.0-beta.7';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -8689,7 +8689,7 @@ const KNOWN_VEHICLES = new Map([
         // manuellen Aktion verknüpft; keine zweite Ausführungslogik.
         const sections = [
             configurationSection('Ausbaustufen', ['level'], [row(levelField), ...existingCoreNodes('level')]),
-            configurationSection('Gebäudestatus', ['state'], [row(statusField), ...existingCoreNodes('state')]),
+            configurationSection('Wachen aktivieren/deaktivieren', ['state'], [row(statusField), ...existingCoreNodes('state')]),
             configurationSection('Erweiterungen', ['extensions'], [...extensionsPage.children]),
             configurationSection('Fahrzeuge & Besatzung', ['vehicle','max','crew'], [...vehiclesPage.children]),
             configurationSection('Anhängerzuweisung', [], [...trailerPage.children], 'trailer')
@@ -8711,11 +8711,11 @@ const KNOWN_VEHICLES = new Map([
         let confirmedActions = new Set();
         let selectionDirty = false;
         const actionNames = new Map([
-            ['level','Ausbaustufen'], ['extensions','Erweiterungen'], ['state','Gebäudestatus'],
+            ['level','Ausbaustufen'], ['extensions','Erweiterungen'], ['state','Wachen aktivieren/deaktivieren'],
             ['vehicle','Fahrzeuge kaufen'], ['max','Maximalpersonal'], ['crew','Personal zuweisen'],
             ['tool:staff','Wachenpersonal'], ['trailer','Anhängerzuweisung'],
             ['tool:move','Wachen verschieben'], ['tool:rename','Wachen umbenennen'],
-            ['tool:activate','Wachen aktivieren'], ['tool:deactivate','Wachen deaktivieren'], ['tool:delete','Wachen löschen'],
+            ['tool:delete','Wachen löschen'],
             ['vehicleStatus','Fahrzeugstatus ändern'], ['vehicleDelete','Fahrzeuge löschen'], ['recruit','Pol-/BePo-Werber']
         ]);
         const actionBoxes = new Map();
@@ -8733,8 +8733,6 @@ const KNOWN_VEHICLES = new Map([
             ['tool:staff','Wachenpersonal',toolsStaffPreview],
             ['tool:move','Wachen verschieben',toolsMovePreview],
             ['tool:rename','Wachen umbenennen',toolsRenamePreview],
-            ['tool:activate','Wachen aktivieren',toolsActivatePreview],
-            ['tool:deactivate','Wachen deaktivieren',toolsDeactivatePreview],
             ['tool:delete','Wachen löschen',toolsDeletePreview]
         ];
         for (const [id,title,preview] of manualBuildingActions) {
@@ -8804,6 +8802,8 @@ const KNOWN_VEHICLES = new Map([
             }
             confirmedActions = new Set([...actionBoxes].filter(([,box]) => box.checked).map(([id]) => id));
             if (!['6','11'].includes(buildingType.value)) confirmedActions.delete('recruit');
+            queuedManualModules.delete('tool:activate');
+            queuedManualModules.delete('tool:deactivate');
             recruitEnabled.checked = confirmedActions.has('recruit');
             syncRecruitType();
             for (const id of actionBoxes.keys()) {
