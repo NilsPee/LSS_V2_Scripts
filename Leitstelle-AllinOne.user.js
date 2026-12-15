@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.18
+ // @version      0.6.0-beta.19
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.18';
+    const VERSION = '0.6.0-beta.19';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -9071,12 +9071,20 @@ const KNOWN_VEHICLES = new Map([
         refitType.onchange=resetRefitEditor;
         refitTemplate.onchange=()=>{clearRefit();drawRefitEditor();};
         refitName.oninput=refitReusable.onchange=refitTarget.oninput=clearRefit;
+        async function refitReadVehicleCache(){
+            const state=await getSyncState(db,'vehicles');
+            if(!state?.complete||state.inProgress)throw Error('Fahrzeugcache fehlt, ist unvollständig oder wird gerade aktualisiert. Bitte Fahrzeug-API einmal manuell aktualisieren.');
+            const cached=await getAllData(db,'vehicles');
+            if(!cached.length)throw Error('Fahrzeugcache leer. Bitte Fahrzeug-API einmal manuell aktualisieren.');
+            vehicles=cached;rebuildVehicles();
+            // Keine API-Synchronisierung und kein Setzen von vehicleLoaded: andere Module behalten ihre bisherige Aktualisierungslogik.
+        }
         refitLoad.onclick=async()=>{
             if(busy||orchestrating)return;
             clearRefit();setBusy(true);
             try{
                 if(!refitType.value)throw Error('Fahrzeugtyp auswählen.');
-                await loadVehicles();
+                await refitReadVehicleCache();
                 const list=selectedToolBuildings().flatMap(b=>vehiclesOf(b.id,Number(refitType.value)));
                 const sample=list.find(v=>statusOf(v)===2)??list[0];
                 if(!sample)throw Error('Kein passendes Fahrzeug in ausgewählten Wachen.');
@@ -9114,7 +9122,7 @@ const KNOWN_VEHICLES = new Map([
                 const target=Number(refitTarget.value),type=Number(refitType.value),template=refitTemplate.value;
                 if(!refitType.value||!template||!Number.isSafeInteger(target)||target<1)throw Error('Typ, Vorlage und Sollanzahl prüfen.');
                 const stations=selectedToolBuildings();if(!stations.length)throw Error('Wachen auswählen.');
-                await loadVehicles(true);
+                await refitReadVehicleCache();
                 const custom=template==='custom';
                 if(custom&&(refitLoadedType!==refitType.value||!refitInputs.size||refitName.value.trim().length<2))throw Error('Umrüstoptionen laden und Namen (mindestens 2 Zeichen) eingeben.');
                 const values=custom?Object.fromEntries([...refitInputs].map(([k,v])=>{
