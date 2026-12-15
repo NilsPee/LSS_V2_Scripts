@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.3
+ // @version      0.6.0-beta.4
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.3';
+    const VERSION = '0.6.0-beta.4';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -45,16 +45,6 @@
             tabs: [
                 ['buildings', 'Einstellungen']
             ]
-        },
-        {
-            id: 'vehicles', title: 'Werkzeuge',
-            tabs: [
-                ['vehicleTools', 'Werkzeuge']
-            ]
-        },
-        {
-            id: 'personnel', title: 'Personal',
-            tabs: [['recruiters', 'Personal verschieben']]
         },
         {
             id: 'plan', title: 'Planung',
@@ -1811,7 +1801,7 @@
         }
 
         // Alte interne Seiten bleiben als Referenzen für bestehende Module erhalten.
-        for (const id of ['extensions', 'vehicles', 'trailers', 'buildingTools']) {
+        for (const id of ['extensions', 'vehicles', 'trailers', 'buildingTools', 'vehicleTools', 'recruiters']) {
             const node = el('div', 'aio-page');
             node.hidden = true;
             content.append(node);
@@ -1819,7 +1809,7 @@
         }
 
         function showTab(id) {
-            if (['extensions', 'vehicles', 'trailers', 'buildingTools'].includes(id)) id = 'buildings';
+            if (['extensions', 'vehicles', 'trailers', 'buildingTools', 'vehicleTools', 'recruiters'].includes(id)) id = 'buildings';
             const group = TAB_GROUPS.find(item =>
                 item.tabs.some(([tabId]) => tabId === id)
             );
@@ -7044,25 +7034,68 @@
             ['selected', 'Nur ausgewählte Ziel-Leitstellen'],
             ['custom', 'Eigene Quell-Leitstellen']
         ]);
-        const recruitSourceCenters = el('div', 'aio-scroll');
+        const recruitSourceCenters = el('div', 'aio-source-grid');
+        const sourceSearch = input('search', 'Quell-Leitstellen suchen …');
+        const sourceAll = button('Alle Treffer auswählen');
+        const sourceNone = button('Treffer abwählen');
+        const sourceCount = el('p', 'aio-muted');
+        const sourcePanel = el('section', 'aio-source-panel');
+        sourcePanel.append(panel('Eigene Quell-Leitstellen', 'Mehrfachauswahl unabhängig von den Ziel-Leitstellen.'), sourceSearch, row(sourceAll, sourceNone), sourceCount, recruitSourceCenters);
+        sourcePanel.hidden = true;
         const sourceSelectionKey = `nilspe.allinone.sourceCenters.${account}`;
         const storedSourceCenters = await GM.getValue(sourceSelectionKey, []);
         const sourceCenterIds = new Set(Array.isArray(storedSourceCenters) ? storedSourceCenters.map(Number) : []);
+        function matchingSourceCenters() {
+            const query = sourceSearch.value.trim().toLocaleLowerCase('de');
+            return centers.filter(center => !query ||
+                String(center.caption ?? '').toLocaleLowerCase('de').includes(query) ||
+                String(center.id).includes(query))
+                .sort((a,b) => String(a.caption ?? '').localeCompare(String(b.caption ?? ''), 'de'));
+        }
+        function updateSourceCount() {
+            sourceCount.textContent = `${centers.filter(c => sourceCenterIds.has(Number(c.id))).length} Leitstellen ausgewählt · ${matchingSourceCenters().length} Treffer`;
+        }
+        function persistSourceCenters() {
+            GM.setValue(sourceSelectionKey, [...sourceCenterIds]).catch(error => log(String(error)));
+            clearRecruitPreview();
+            updateSourceCount();
+        }
         function drawSourceCenters() {
             recruitSourceCenters.replaceChildren();
-            for (const center of centers) {
+            const fragment = document.createDocumentFragment();
+            for (const center of matchingSourceCenters()) {
                 const box = input('checkbox');
                 const id = Number(center.id);
                 box.checked = sourceCenterIds.has(id);
+                box.disabled = busy;
                 box.onchange = () => {
                     if (box.checked) sourceCenterIds.add(id); else sourceCenterIds.delete(id);
-                    GM.setValue(sourceSelectionKey, [...sourceCenterIds]).catch(error => log(String(error)));
-                    clearRecruitPreview();
-                    invalidate();
+                    persistSourceCenters();
                 };
-                recruitSourceCenters.append(row(field(center.caption ?? String(id), box)));
+                const label = el('label', 'aio-source-item');
+                const name = el('span', '', center.caption ?? String(id));
+                name.title = `${center.caption ?? ''} (${id})`;
+                label.append(box, name);
+                fragment.append(label);
             }
+            recruitSourceCenters.append(fragment);
+            sourcePanel.hidden = recruitSourceScope.value !== 'custom';
+            updateSourceCount();
         }
+        sourceSearch.oninput = drawSourceCenters;
+        sourceAll.onclick = () => {
+            if (busy || orchestrating) return;
+            for (const center of matchingSourceCenters()) sourceCenterIds.add(Number(center.id));
+            persistSourceCenters();
+            drawSourceCenters();
+        };
+        sourceNone.onclick = () => {
+            if (busy || orchestrating) return;
+            for (const center of matchingSourceCenters()) sourceCenterIds.delete(Number(center.id));
+            persistSourceCenters();
+            drawSourceCenters();
+        };
+        recruitSourceScope.addEventListener('change', drawSourceCenters);
         const recruitExcludeSources = input(
             'text', 'Quellwachen-IDs, mit Komma getrennt'
         );
@@ -7118,8 +7151,7 @@
                 field('Quell-Leitstellen', recruitSourceScope),
                 field('Quellwachen ausschließen', recruitExcludeSources)
             ),
-            panel('Eigene Quell-Leitstellen', 'Eine oder mehrere auswählen und oben Eigene Quell-Leitstellen einstellen.'),
-            recruitSourceCenters,
+            sourcePanel,
             row(recruitPreview, recruitRun, recruitAdd),
             recruitStatus,
             recruitList
@@ -8453,7 +8485,8 @@
             ['vehicle','Fahrzeuge kaufen'], ['max','Maximalpersonal'], ['crew','Personal zuweisen'],
             ['tool:staff','Wachenpersonal'], ['trailer','Anhängerzuweisung'],
             ['tool:move','Wachen verschieben'], ['tool:rename','Wachen umbenennen'],
-            ['tool:activate','Wachen aktivieren'], ['tool:deactivate','Wachen deaktivieren'], ['tool:delete','Wachen löschen']
+            ['tool:activate','Wachen aktivieren'], ['tool:deactivate','Wachen deaktivieren'], ['tool:delete','Wachen löschen'],
+            ['vehicleStatus','Fahrzeugstatus ändern'], ['vehicleDelete','Fahrzeuge löschen'], ['recruit','Pol-/BePo-Werber']
         ]);
         const actionBoxes = new Map();
         for (const [id, label] of actionNames) {
@@ -8480,6 +8513,28 @@
             const nodes = [heading,actions].filter(Boolean);
             if (id === 'tool:rename') nodes.unshift(row(field('Namenspräfix', centralPrefix)));
             sections.push(configurationSection(title, [], nodes, id));
+        }
+        // Fahrzeugwerkzeuge behalten ihre eigenen vollständigen Vorschauen.
+        const vehicleToolsNodes = [...vehicleToolsPage.children];
+        const vehicleStatusHeading = vehicleStatusType.closest('.aio-row').previousElementSibling;
+        const split = vehicleToolsNodes.indexOf(vehicleStatusHeading);
+        if (split < 1) throw new Error('Fahrzeugwerkzeuge konnten nicht getrennt werden.');
+        sections.push(configurationSection('Fahrzeuge löschen', [], vehicleToolsNodes.slice(0,split), 'vehicleDelete'));
+        sections.push(configurationSection('Fahrzeugstatus', [], vehicleToolsNodes.slice(split), 'vehicleStatus'));
+        const recruiterSection = configurationSection('Pol-/BePo-Werber', [], [...recruitersPage.children], 'recruit');
+        recruiterSection.active = () => recruitEnabled.checked;
+        sections.push(recruiterSection);
+        const recruitField = recruitType.closest('label');
+        recruitField.hidden = true;
+        // Der globale Gebäudetyp ist auch die Zielwache des Werbers.
+        function syncRecruitType() {
+            const supported = ['6','11'].includes(buildingType.value);
+            actionBoxes.get('recruit').closest('label').hidden = !supported;
+            if (supported && recruitType.value !== buildingType.value) {
+                recruitType.value = buildingType.value;
+                recruitType.onchange();
+            }
+            recruitType.disabled = true;
         }
         // Gemeinsame Vorschau und Fortschritt der Wachen-Aktionen.
         const toolsFeedback = el('section','aio-config-section');
@@ -8510,7 +8565,11 @@
                 return;
             }
             confirmedActions = new Set([...actionBoxes].filter(([,box]) => box.checked).map(([id]) => id));
+            if (!['6','11'].includes(buildingType.value)) confirmedActions.delete('recruit');
+            recruitEnabled.checked = confirmedActions.has('recruit');
+            syncRecruitType();
             for (const id of actionBoxes.keys()) {
+                if (id === 'recruit') continue;
                 const queue = corePhaseIds.includes(id) ? queuedCorePhases : queuedManualModules;
                 if (confirmedActions.has(id)) queue.add(id); else queue.delete(id);
             }
@@ -8522,7 +8581,8 @@
         };
         function syncConfigurationSelection() {
             for (const [id, box] of actionBoxes) {
-                const selected = queuedCorePhases.has(id) || queuedManualModules.has(id);
+                const selected = id === 'recruit' ? recruitEnabled.checked : queuedCorePhases.has(id) || queuedManualModules.has(id);
+                if (id === 'recruit') recruitAdd.textContent = selected ? 'Aus Gesamtlauf entfernen' : 'Zum Gesamtlauf';
                 if (!selectionDirty) box.checked = selected;
                 const core = coreModuleControls.get(id);
                 const manual = manualModules.get(id);
@@ -8530,7 +8590,7 @@
                 if (add) add.textContent = selected ? 'Aus Gesamtlauf entfernen' : 'Zum Gesamtlauf';
             }
             for (const section of sections) {
-                section.state.textContent = section.active() ? 'Im Gesamtlauf' : 'Einzelausführung';
+                section.state.textContent = (section === recruiterSection ? recruitEnabled.checked : section.active()) ? 'Im Gesamtlauf' : 'Einzelausführung';
             }
         }
         // Sichtbare Personalwerte und gespeicherte Werte synchron halten.
@@ -8538,6 +8598,8 @@
         toolsAutomatic.addEventListener('change', () => { centralHiring.checked = toolsAutomatic.checked; });
         buildingType.addEventListener('change', () => {
             confirmedActions.clear();
+            recruitEnabled.checked = false;
+            syncRecruitType();
             for (const [id,box] of actionBoxes) {
                 box.checked = false;
                 queuedCorePhases.delete(id);
@@ -8548,6 +8610,7 @@
             renderConfirmedModules();
             updateQueuedModules();
         });
+        syncRecruitType();
         renderConfirmedModules();
         // Direktes Ändern der zentralen Personalwerte muss auch die
         // Vorschau der bestehenden Wachenpersonal-Aktion ungültig machen.
@@ -8563,10 +8626,23 @@
         });
         buildingsPage.addEventListener('input', event => {
             if (event.target !== stationSearch) invalidate();
-            if (moduleArea.contains(event.target)) clearToolPreview();
+            if (moduleArea.contains(event.target)) {
+                clearToolPreview();
+                clearVehicleDeletePreview();
+                clearVehicleStatusPreview();
+                clearTrailerPreview();
+                clearRecruitPreview();
+            }
         });
         buildingsPage.addEventListener('change', event => {
             if (![...actionBoxes.values()].includes(event.target)) invalidate();
+            if (moduleArea.contains(event.target)) {
+                clearToolPreview();
+                clearVehicleDeletePreview();
+                clearVehicleStatusPreview();
+                clearTrailerPreview();
+                clearRecruitPreview();
+            }
         });
         // INITIALISIERUNG
         // =================================================
@@ -8827,6 +8903,7 @@
             recruitEducation.disabled = recruitMode.value !== 'trained';
             updateQueuedModules();
             drawCenters();
+            syncRecruitType();
             drawSourceCenters();
             drawStations();
             if (buildingType.value && centralSettings[buildingType.value]) applyCentralSettings();
@@ -8915,6 +8992,35 @@
                 font-size: 12px;
             }
             #nilspe-all-in-one .aio-config-body { padding-top: 12px; }
+            #nilspe-all-in-one .aio-source-grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fit,minmax(210px,1fr));
+                gap: 4px 12px;
+                max-height: 260px;
+                overflow-y: auto;
+                padding: 8px;
+                border: 1px solid #8885;
+                border-radius: 5px;
+            }
+            #nilspe-all-in-one .aio-source-item {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                min-width: 0;
+                padding: 3px 4px;
+                font-weight: normal;
+                margin: 0;
+            }
+            #nilspe-all-in-one .aio-source-item span {
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            #nilspe-all-in-one .aio-source-panel > input {
+                width: 100%;
+                margin-bottom: 8px;
+            }
+            #nilspe-all-in-one [hidden] { display: none !important; }
             #nilspe-all-in-one .aio-header {
                 display: flex;
                 align-items: flex-start;
