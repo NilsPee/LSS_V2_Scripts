@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.20
+ // @version      0.6.0-beta.21
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.20';
+    const VERSION = '0.6.0-beta.21';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -8291,6 +8291,7 @@ const KNOWN_VEHICLES = new Map([
                     }
                     const module = manualModules.get(id);
                     await module.preview.onclick();
+                    if(id==='refit'&&!module.snapshot())throw new Error(refitStatus.textContent);
                     if (overallStopRequested) {
                         throw new Error('Vorschau angehalten.');
                     }
@@ -8300,8 +8301,7 @@ const KNOWN_VEHICLES = new Map([
                         manualStatus(id).textContent.trim()) ||
                         (id === 'quickSettings' && !/^0 Änderungen/.test(
                             quickStatus.textContent.trim())))) {
-                        throw new Error(`${module.title}: Vorschau fehlgeschlagen. ` +
-                            'Modulmeldung prüfen.');
+                        throw new Error(`${module.title}: ${manualStatus(id).textContent.trim() || 'Vorschau fehlgeschlagen.'}`);
                     }
                     manual.push({ id, title: module.title, count, ...(id==='refit'?{snapshot}: {}) });
                     log(`${module.title}: ${fmt(count)} offene Aufgaben.`);
@@ -9159,7 +9159,7 @@ const KNOWN_VEHICLES = new Map([
                 refitPlan={signature:refitSignature(),time:Date.now(),template,type,target,values,tasks,custom,name:refitName.value.trim(),reusable:custom&&refitReusable.checked};
                 refitStatus.textContent=fmt(tasks.length)+' Umrüstungen · '+fmt(complete)+' fertig · '+fmt(runningCount)+' laufend (vorsorglich angerechnet) · '+fmt(blocked)+' unklare Wachen/Fahrzeuge';
                 refitLog.textContent=Object.entries(values).map(([k,v])=>({cabin_size:'Kabine',water_tank_capacity:'Wassertank',pump_capacity:'Pumpe',foam_capacity:'Schaummittel'}[k])+': '+fmt(v)).join(' · ')+'\n'+tasks.slice(0,100).map(t=>buildingLabel(t.building)+' · Fahrzeug '+t.id).join('\n')+(tasks.length>100?'\nWeitere '+(tasks.length-100)+' Aufgaben':'');
-            }catch(e){clearRefit();refitStatus.textContent='Fehler: '+e.message;}finally{setBusy(false);}
+            }catch(e){clearRefit();moduleError('Fahrzeugumrüstung','Vorschau',e,refitStatus);refitLog.textContent='Fehler: '+e.message;}finally{setBusy(false);}
         };
         refitRun.onclick=async()=>{
             if(busy||!refitPlan)return;
