@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.2
+ // @version      0.6.0-beta.3
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.2';
+    const VERSION = '0.6.0-beta.3';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -41,16 +41,15 @@
             ]
         },
         {
-            id: 'buildings', title: 'Wachen',
+            id: 'buildings', title: 'Einstellungen',
             tabs: [
-                ['buildings', 'Wachenkonfiguration'],
-                ['buildingTools', 'Wachen-Aktionen']
+                ['buildings', 'Einstellungen']
             ]
         },
         {
-            id: 'vehicles', title: 'Fahrzeuge',
+            id: 'vehicles', title: 'Werkzeuge',
             tabs: [
-                ['vehicleTools', 'Fahrzeug-Aktionen']
+                ['vehicleTools', 'Werkzeuge']
             ]
         },
         {
@@ -1812,7 +1811,7 @@
         }
 
         // Alte interne Seiten bleiben als Referenzen für bestehende Module erhalten.
-        for (const id of ['extensions', 'vehicles', 'trailers']) {
+        for (const id of ['extensions', 'vehicles', 'trailers', 'buildingTools']) {
             const node = el('div', 'aio-page');
             node.hidden = true;
             content.append(node);
@@ -1820,7 +1819,7 @@
         }
 
         function showTab(id) {
-            if (['extensions', 'vehicles', 'trailers'].includes(id)) id = 'buildings';
+            if (['extensions', 'vehicles', 'trailers', 'buildingTools'].includes(id)) id = 'buildings';
             const group = TAB_GROUPS.find(item =>
                 item.tabs.some(([tabId]) => tabId === id)
             );
@@ -1843,7 +1842,7 @@
             }
 
             for (const subNav of secondaryNav.children) {
-                subNav.hidden = subNav.dataset.group !== group.id;
+                subNav.hidden = subNav.dataset.group !== group.id || group.tabs.length === 1;
 
                 for (const node of subNav.children) {
                     node.classList.toggle(
@@ -7838,7 +7837,7 @@
         function registerManualModule(id, title, preview, run, snapshot, count) {
             const add = button('Zum Gesamtlauf');
             run.after(add);
-            const module = { id, title, preview, run, snapshot, count };
+            const module = { id, title, preview, run, add, snapshot, count };
             manualModules.set(id, module);
             add.onclick = () => {
                 if (busy || orchestrating) return;
@@ -8391,8 +8390,8 @@
         // ZENTRALE WACHENKONFIGURATION – bestehende Module und Eingaben
         // werden lediglich umgeordnet, nicht neu implementiert.
         function configurationSection(title, ids, nodes, manualId = null) {
-            const details = el('details', 'aio-config-section');
-            const head = el('summary', 'aio-config-summary');
+            const details = el('section', 'aio-config-section');
+            const head = el('div', 'aio-config-summary');
             const label = el('strong', '', title);
             const state = el('span', 'aio-muted', '');
             head.append(label, state);
@@ -8401,7 +8400,8 @@
             details.append(head, body);
             const active = () => ids.some(id => queuedCorePhases.has(id)) ||
                 (manualId && queuedManualModules.has(manualId));
-            return {details, state, active, body};
+            details.hidden = true;
+            return {details, state, active, body, ids: [...ids, ...(manualId ? [manualId] : [])]};
         }
         const typeField = buildingType.closest('label');
         const levelField = targetLevel.closest('label');
@@ -8413,10 +8413,12 @@
         };
         const selection = el('section', 'aio-config-selection');
         selection.append(panel('Wachentyp & Aktionen',
-            'Leitstellen zuerst auswählen. Danach Wachentyp und gewünschte Aktionen wählen. Gespeicherte Werte sind unabhängig vom Gesamtlauf.'),
+            'Gebäudetyp und Module auswählen, anschließend Auswahl übernehmen. Nur bestätigte Module werden angezeigt.'),
             row(typeField));
         const selectionGrid = el('div', 'aio-config-grid');
-        selection.append(selectionGrid);
+        const applySelection = button('Auswahl übernehmen', 'primary');
+        const selectionStatus = el('p', 'aio-muted', 'Noch keine Module ausgewählt.');
+        selection.append(selectionGrid, row(applySelection), selectionStatus);
         const savedSettings = el('section', 'aio-config-save');
         savedSettings.append(centralTypeLabel, row(field('Namenspräfix', centralPrefix),
             field('Personal-Soll', centralStaff), field('Automatische Werbung', centralHiring)),
@@ -8437,47 +8439,116 @@
         if (oldCentralHeading?.textContent.includes('Zentrale Einstellungen je Gebäudetyp')) oldCentralHeading.remove();
         const oldTemplateIntro = templatesPage.querySelector('h2');
         if (oldTemplateIntro) oldTemplateIntro.textContent = 'Alte Vorlagen importieren / verwalten';
-        buildingsPage.replaceChildren(selection, savedSettings, stationPanel, ...sections.map(x => x.details));
+        const moduleArea = el('div', 'aio-config-modules');
+        const moduleParking = el('div');
+        moduleParking.hidden = true;
+        const settingsFooter = el('div', 'aio-config-save');
+        settingsFooter.append(row(centralSave, centralLoad));
+        buildingsPage.replaceChildren(selection, stationPanel, moduleArea, settingsFooter, moduleParking);
+        settingsFooter.hidden = true;
+        let confirmedActions = new Set();
+        let selectionDirty = false;
         const actionNames = new Map([
             ['level','Ausbaustufen'], ['extensions','Erweiterungen'], ['state','Gebäudestatus'],
             ['vehicle','Fahrzeuge kaufen'], ['max','Maximalpersonal'], ['crew','Personal zuweisen'],
-            ['tool:staff','Wachenpersonal'], ['trailer','Anhängerzuweisung']
+            ['tool:staff','Wachenpersonal'], ['trailer','Anhängerzuweisung'],
+            ['tool:move','Wachen verschieben'], ['tool:rename','Wachen umbenennen'],
+            ['tool:activate','Wachen aktivieren'], ['tool:deactivate','Wachen deaktivieren'], ['tool:delete','Wachen löschen']
         ]);
         const actionBoxes = new Map();
         for (const [id, label] of actionNames) {
             const box = input('checkbox');
             actionBoxes.set(id, box);
-            const manual = id === 'trailer' || id === 'tool:staff';
             box.onchange = () => {
-                const queue = manual ? queuedManualModules : queuedCorePhases;
-                if (box.checked) queue.add(id); else queue.delete(id);
-                updateQueuedModules();
+                selectionDirty = true;
+                selectionStatus.textContent = 'Auswahl geändert – bitte übernehmen.';
+                invalidate();
             };
             selectionGrid.append(field(label, box));
         }
-        const staffPanel = configurationSection('Wachenpersonal ausführen', [], [
-            panel('Wachenpersonal', 'Die gespeicherten Werte werden für die bisherige Wachenpersonal-Aktion verwendet.'),
-            row(button('Wachenpersonal konfigurieren'))
-        ], 'tool:staff');
-        // Die vorhandenen Felder und Buttons bleiben dieselben Objekte.
-        // Status / Vorschau des manuellen Moduls bleiben in Wachen-Aktionen sichtbar.
-        staffPanel.body.querySelector('button').onclick = () => showTab('buildingTools');
-        buildingsPage.insertBefore(staffPanel.details, sections[0].details);
-        sections.push(staffPanel);
+        const manualBuildingActions = [
+            ['tool:staff','Wachenpersonal',toolsStaffPreview],
+            ['tool:move','Wachen verschieben',toolsMovePreview],
+            ['tool:rename','Wachen umbenennen',toolsRenamePreview],
+            ['tool:activate','Wachen aktivieren',toolsActivatePreview],
+            ['tool:deactivate','Wachen deaktivieren',toolsDeactivatePreview],
+            ['tool:delete','Wachen löschen',toolsDeletePreview]
+        ];
+        for (const [id,title,preview] of manualBuildingActions) {
+            const actions = preview.parentElement;
+            const heading = actions.previousElementSibling;
+            const nodes = [heading,actions].filter(Boolean);
+            if (id === 'tool:rename') nodes.unshift(row(field('Namenspräfix', centralPrefix)));
+            sections.push(configurationSection(title, [], nodes, id));
+        }
+        // Gemeinsame Vorschau und Fortschritt der Wachen-Aktionen.
+        const toolsFeedback = el('section','aio-config-section');
+        toolsFeedback.append(toolsStatus, toolsProgress, toolsPreviewList);
+        const manualBuildingIds = new Set(manualBuildingActions.map(x => x[0]));
+        const vehiclePhaseIds = ['vehicle','max','crew'];
+        function renderConfirmedModules() {
+            const visible = sections.filter(section => section.ids.some(id => confirmedActions.has(id)));
+            // Nicht ausgewählte Module bleiben als DOM-Objekte erhalten,
+            // werden aber nicht in der Einstellungsseite angezeigt.
+            for (const section of sections) section.details.hidden = !visible.includes(section);
+            moduleParking.append(...sections.filter(section => !visible.includes(section)).map(section => section.details), toolsFeedback);
+            moduleArea.replaceChildren(...visible.map(section => section.details));
+            if ([...confirmedActions].some(id => manualBuildingIds.has(id))) moduleArea.append(toolsFeedback);
+            settingsFooter.hidden = !visible.length;
+            for (const id of vehiclePhaseIds) {
+                const controls = coreModuleControls.get(id);
+                const actions = controls.preview.parentElement;
+                for (const node of [actions.previousElementSibling,actions,actions.nextElementSibling]) {
+                    if (node) node.hidden = !confirmedActions.has(id);
+                }
+            }
+        }
+        applySelection.onclick = () => {
+            if (busy || orchestrating) return;
+            if (!buildingType.value) {
+                selectionStatus.textContent = 'Bitte zuerst einen Gebäudetyp auswählen.';
+                return;
+            }
+            confirmedActions = new Set([...actionBoxes].filter(([,box]) => box.checked).map(([id]) => id));
+            for (const id of actionBoxes.keys()) {
+                const queue = corePhaseIds.includes(id) ? queuedCorePhases : queuedManualModules;
+                if (confirmedActions.has(id)) queue.add(id); else queue.delete(id);
+            }
+            selectionDirty = false;
+            selectionStatus.textContent = confirmedActions.size
+                ? `${confirmedActions.size} Module ausgewählt.` : 'Keine Module ausgewählt.';
+            renderConfirmedModules();
+            updateQueuedModules();
+        };
         function syncConfigurationSelection() {
             for (const [id, box] of actionBoxes) {
-                box.checked = queuedCorePhases.has(id) || queuedManualModules.has(id);
+                const selected = queuedCorePhases.has(id) || queuedManualModules.has(id);
+                if (!selectionDirty) box.checked = selected;
                 const core = coreModuleControls.get(id);
                 const manual = manualModules.get(id);
                 const add = core?.add ?? manual?.add;
-                if (add) add.textContent = box.checked ? 'Aus Gesamtlauf entfernen' : 'Zum Gesamtlauf';
+                if (add) add.textContent = selected ? 'Aus Gesamtlauf entfernen' : 'Zum Gesamtlauf';
             }
             for (const section of sections) {
-                const active = Boolean(section.active());
-                section.details.open = active;
-                section.state.textContent = active ? 'Im Gesamtlauf' : 'Nicht ausgewählt';
+                section.state.textContent = section.active() ? 'Im Gesamtlauf' : 'Einzelausführung';
             }
         }
+        // Sichtbare Personalwerte und gespeicherte Werte synchron halten.
+        toolsStaffTarget.addEventListener('input', () => { centralStaff.value = toolsStaffTarget.value; });
+        toolsAutomatic.addEventListener('change', () => { centralHiring.checked = toolsAutomatic.checked; });
+        buildingType.addEventListener('change', () => {
+            confirmedActions.clear();
+            for (const [id,box] of actionBoxes) {
+                box.checked = false;
+                queuedCorePhases.delete(id);
+                queuedManualModules.delete(id);
+            }
+            selectionDirty = false;
+            selectionStatus.textContent = 'Module auswählen und Auswahl übernehmen.';
+            renderConfirmedModules();
+            updateQueuedModules();
+        });
+        renderConfirmedModules();
         // Direktes Ändern der zentralen Personalwerte muss auch die
         // Vorschau der bestehenden Wachenpersonal-Aktion ungültig machen.
         centralStaff.addEventListener('input', () => {
@@ -8492,6 +8563,7 @@
         });
         buildingsPage.addEventListener('input', event => {
             if (event.target !== stationSearch) invalidate();
+            if (moduleArea.contains(event.target)) clearToolPreview();
         });
         buildingsPage.addEventListener('change', event => {
             if (![...actionBoxes.values()].includes(event.target)) invalidate();
@@ -8836,7 +8908,6 @@
                 gap: 8px;
             }
             #nilspe-all-in-one .aio-config-summary {
-                cursor: pointer;
                 padding: 5px 0;
             }
             #nilspe-all-in-one .aio-config-summary span {
