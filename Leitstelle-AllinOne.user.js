@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.17
+ // @version      0.6.0-beta.18
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.17';
+    const VERSION = '0.6.0-beta.18';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -9005,8 +9005,6 @@ const KNOWN_VEHICLES = new Map([
             if(action.origin!==location.origin||!action.pathname.endsWith('/refit_vehicle/'+id))throw Error('Umrüstformular nicht eindeutig: '+id+' ('+action.pathname+')');
             const templates=[...(doc.querySelector('#fitting_template_select')?.options??[])].filter(o=>o.value.trim());
             const commit=[...doc.querySelectorAll('button,input[type="submit"],input[type="button"]')].map(e=>(e.value||e.textContent||'').trim()).find(t=>/fahrzeug umrüsten/i.test(t)&&/credits/i.test(t)&&!/coins/i.test(t));
-            const price=commit?.match(/([\d.'\s]+)\s*Credits/i);
-            const cost=price?Number(price[1].replace(/[.'\s]/g,'')):null;
             const limits=new Map();
             for(const k of Object.keys(refitFields)){
                 const wrapper=form.querySelector('#'+k+'_progress');
@@ -9016,7 +9014,7 @@ const KNOWN_VEHICLES = new Map([
                 const min=Number(slider.getAttribute('min')),max=Number(slider.getAttribute('max')),step=Number(slider.dataset.servstep),value=Number(hidden.value);
                 if([min,max,step,value].every(Number.isSafeInteger)&&step>0&&max>=min&&value>=min&&value<=max)limits.set(k,{min,max,step,value,label:wrapper.querySelector('label')?.textContent.trim()??k});
             }
-            return {form,action:action.href,templates,commit,cost,limits};
+            return {form,action:action.href,templates,commit,limits};
         }
         async function refitValues(id){
             if(!/^\d+$/.test(id))throw Error('Ungültige Vorlagen-ID.');
@@ -9068,7 +9066,7 @@ const KNOWN_VEHICLES = new Map([
                 const scale=el('div','aio-refit-scale');scale.append(el('span','',fmt(min)),el('span','','Schrittweite '+fmt(step)),el('span','',fmt(max)));
                 wrap.append(el('strong','',label),line,scale);refitEditor.append(wrap);
             }
-            refitEditor.append(el('p','aio-muted','Grenzwerte aus dem aktuellen Spielformular. Individuelle Umrüstungen bleiben bis zur verifizierten Preisberechnung ohne Kauf-Freigabe.'));
+            refitEditor.append(el('p','aio-muted','Grenzwerte aus dem aktuellen Spielformular. Umrüstung ausschließlich mit Credits.'));
         }
         refitType.onchange=resetRefitEditor;
         refitTemplate.onchange=()=>{clearRefit();drawRefitEditor();};
@@ -9106,6 +9104,9 @@ const KNOWN_VEHICLES = new Map([
             }
             return {done,running,candidates,uncertain};
         }
+        function refitAllowed(form,values){
+            return Object.keys(values).length===form.limits.size&&Object.entries(values).every(([k,n])=>{const l=form.limits.get(k);return l&&n>=l.min&&n<=l.max&&(n===l.value||(n-l.min)%l.step===0);});
+        }
         refitPreview.onclick=async()=>{
             if(busy||orchestrating)return;
             clearRefit();cancelled=false;setBusy(true,true);refitLog.textContent='';
@@ -9121,7 +9122,7 @@ const KNOWN_VEHICLES = new Map([
                     if(v.value===''||!Number.isSafeInteger(n)||n<l.min||n>l.max||(n!==l.value&&(n-l.min)%l.step!==0))throw Error('Ungültiger Zielwert: '+l.label);
                     return [k,n];
                 })):await refitValues(template),tasks=[];
-                let complete=0,runningCount=0,blocked=0,cost=0,index=0;
+                let complete=0,runningCount=0,blocked=0,index=0;
                 for(const b of stations){
                     if(cancelled)throw Error('Vorschau abgebrochen.');
                     refitStatus.textContent='Prüfe Wache '+(++index)+' / '+stations.length;
@@ -9131,30 +9132,31 @@ const KNOWN_VEHICLES = new Map([
                     for(const id of scan.candidates.slice(0,Math.max(0,target-scan.done-scan.running))){
                         const form=await refitForm(id);
                         if(custom){
-                            if(!form||Object.entries(values).some(([k,n])=>{const l=form.limits.get(k);return !l||n<l.min||n>l.max||(n!==l.value&&(n-l.min)%l.step!==0);})){blocked++;continue;}
-                            tasks.push({id,building:Number(b.id),cost:null});
+                            if(!form?.commit||!refitAllowed(form,values)){blocked++;continue;}
                         }else{
-                            if(!form?.commit||!Number.isSafeInteger(form.cost)||form.cost<0||!form.templates.some(o=>o.value===template)){blocked++;continue;}
-                            tasks.push({id,building:Number(b.id),cost:form.cost});cost+=form.cost;
+                            if(!form?.commit||!form.templates.some(o=>o.value===template)){blocked++;continue;}
                         }
+                        tasks.push({id,building:Number(b.id)});
                         await sleep(ACTION_DELAY);
                     }
                 }
-                refitPlan=custom?null:{signature:refitSignature(),time:Date.now(),template,type,target,values,tasks,cost};
-                refitStatus.textContent=fmt(tasks.length)+' Umrüstungen · '+(custom?'Preis noch nicht verifiziert – Start gesperrt':fmt(cost)+' Credits')+' · '+fmt(complete)+' fertig · '+fmt(runningCount)+' laufend (vorsorglich angerechnet) · '+fmt(blocked)+' unklare Wachen/Fahrzeuge';
-                refitLog.textContent=Object.entries(values).map(([k,v])=>({cabin_size:'Kabine',water_tank_capacity:'Wassertank',pump_capacity:'Pumpe',foam_capacity:'Schaummittel'}[k])+': '+fmt(v)).join(' · ')+'\n'+tasks.slice(0,100).map(t=>buildingLabel(t.building)+' · Fahrzeug '+t.id+' · '+(t.cost==null?'Preis offen':fmt(t.cost)+' Credits')).join('\n')+(tasks.length>100?'\nWeitere '+(tasks.length-100)+' Aufgaben':'');
+                refitPlan={signature:refitSignature(),time:Date.now(),template,type,target,values,tasks,custom,name:refitName.value.trim(),reusable:custom&&refitReusable.checked};
+                refitStatus.textContent=fmt(tasks.length)+' Umrüstungen · '+fmt(complete)+' fertig · '+fmt(runningCount)+' laufend (vorsorglich angerechnet) · '+fmt(blocked)+' unklare Wachen/Fahrzeuge';
+                refitLog.textContent=Object.entries(values).map(([k,v])=>({cabin_size:'Kabine',water_tank_capacity:'Wassertank',pump_capacity:'Pumpe',foam_capacity:'Schaummittel'}[k])+': '+fmt(v)).join(' · ')+'\n'+tasks.slice(0,100).map(t=>buildingLabel(t.building)+' · Fahrzeug '+t.id).join('\n')+(tasks.length>100?'\nWeitere '+(tasks.length-100)+' Aufgaben':'');
             }catch(e){clearRefit();refitStatus.textContent='Fehler: '+e.message;}finally{setBusy(false);}
         };
         refitRun.onclick=async()=>{
             if(busy||orchestrating||!refitPlan)return;
             const plan=refitPlan;
             if(plan.signature!==refitSignature()||Date.now()-plan.time>PLAN_MAX_AGE){clearRefit();refitStatus.textContent='Vorschau veraltet – erneut prüfen.';return;}
-            if(!plan.tasks.length||!window.confirm(fmt(plan.tasks.length)+' Umrüstungen für maximal '+fmt(plan.cost)+' Credits starten?'))return;
+            if(!plan.tasks.length||!window.confirm(fmt(plan.tasks.length)+' kostenpflichtige Umrüstungen mit Credits starten? Gesamtpreis wird derzeit nicht berechnet.'))return;
             clearRefit();cancelled=false;setBusy(true,true);
             let done=0,errors=0;
             try{
-                const current=await refitValues(plan.template);
-                if(JSON.stringify(Object.entries(current).sort())!==JSON.stringify(Object.entries(plan.values).sort()))throw Error('Vorlage geändert – neue Vorschau erforderlich.');
+                if(!plan.custom){
+                    const current=await refitValues(plan.template);
+                    if(JSON.stringify(Object.entries(current).sort())!==JSON.stringify(Object.entries(plan.values).sort()))throw Error('Vorlage geändert – neue Vorschau erforderlich.');
+                }
                 for(const task of plan.tasks){
                     if(cancelled)break;
                     const b=buildingById.get(task.building);
@@ -9162,11 +9164,14 @@ const KNOWN_VEHICLES = new Map([
                     const scan=await refitScan(b,plan.type,plan.values);
                     if(scan.uncertain||scan.done+scan.running>=plan.target||!scan.candidates.includes(task.id))throw Error('Bestand geändert oder unklar – neue Vorschau erforderlich.');
                     const form=await refitForm(task.id);
-                    if(!form?.commit||form.cost!==task.cost||!form.templates.some(o=>o.value===plan.template))throw Error('Formular, Vorlage oder Preis geändert.');
+                    if(!form?.commit||(plan.custom?!refitAllowed(form,plan.values):!form.templates.some(o=>o.value===plan.template)))throw Error('Credits-Formular oder Umrüstoptionen geändert.');
                     const data=new FormData(form.form);
-                    data.set('vehicle_fitting_template[id]',plan.template);
+                    data.set('vehicle_fitting_template[id]',plan.custom?'':plan.template);
                     for(const [k,v] of Object.entries(plan.values))data.set(k+'_new_value',String(v));
-                    data.set('vehicle_fitting_template[template_caption]','');data.set('refit_with_coins','');data.set('commit',form.commit);
+                    data.set('vehicle_fitting_template[template_caption]',plan.custom?plan.name:'');
+                    data.delete('reusable_template');
+                    if(plan.custom&&plan.reusable&&done===0)data.set('reusable_template','1');
+                    data.set('refit_with_coins','');data.set('commit',form.commit);
                     if(cancelled)break;
                     const response=await fetch(form.action,{method:'POST',credentials:'same-origin',body:data,redirect:'follow'});
                     if(!response.ok)throw Error('POST HTTP '+response.status+' – keine automatische Wiederholung.');
