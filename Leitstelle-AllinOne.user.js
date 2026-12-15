@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.11
+ // @version      0.6.0-beta.13
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.11';
+    const VERSION = '0.6.0-beta.13';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -48,10 +48,9 @@
         },
         {
             id: 'plan', title: 'Planung',
-            tabs: [
-                ['run', 'Ablauf']
-            ]
-        }
+            tabs: [['run', 'Ablauf']]
+        },
+        { id: 'stats', title: 'Statistik', tabs: [['stats','Statistik']] }
     ];
 
     const CREW_MODES = [
@@ -1947,6 +1946,7 @@ const KNOWN_VEHICLES = new Map([
             }
 
             drawSummary();
+            if (id === 'stats') void readStatsCache();
         }
 
         function setStatus(message) {
@@ -3717,6 +3717,7 @@ const KNOWN_VEHICLES = new Map([
                 ? `Im Gesamtlauf: ${names.join(' · ')}`
                 : 'Noch keine Module hinzugefügt.';
             if (typeof syncConfigurationSelection === 'function') syncConfigurationSelection();
+            drawSummary();
             invalidate();
         }
 
@@ -3795,9 +3796,8 @@ const KNOWN_VEHICLES = new Map([
                             'Nicht gewählt'
                     ],
                     [
-                        'Vorlage',
-                        templateName.value ||
-                            'Ohne Namen'
+                        'Module im Gesamtlauf',
+                        queuedCorePhases.size + queuedManualModules.size + Number(recruitEnabled.checked)
                     ]
                 ]
             ) {
@@ -8660,6 +8660,263 @@ const KNOWN_VEHICLES = new Map([
             eta.hidden = bar.hidden;
         }
 
+        // =================================================
+        // STATISTIK – ausschließlich lesende Auswertung des lokalen Caches
+        // =================================================
+        const statsPage = pages.get('stats');
+        const statsScope = select([['all','Alle Leitstellen'],['selected','Ausgewählte Leitstellen'],['custom','Eigene Auswahl']]);
+        const statsOrg = select([['','Alle Organisationen'],...['Feuerwehr','Polizei','BePol','Rettungsdienst','THW','Sonstige'].map(x=>[x,x])]);
+        const statsBuilding = select([['','Alle Gebäudetypen']]);
+        const statsVehicle = select([['','Alle Fahrzeugtypen']]);
+        const statsView = select([['overview','Übersicht'],['buildings','Gebäude'],['vehicles','Fahrzeuge'],['staff','Personal'],['extensions','Erweiterungen']]);
+        const statsGroup = select([['type','Nach Typ'],['center','Nach Leitstelle'],['org','Nach Organisation']]);
+        const statsSearch = input('search','Tabelle durchsuchen …');
+        const statsRefresh = button('Cache erneut lesen');
+        const statsExport = button('CSV exportieren');
+        const statsInfo = el('p','aio-muted');
+        const statsCards = el('div','aio-summary');
+        const statsCharts = el('div','aio-stats-charts');
+        const statsScroll = el('div','aio-list aio-quick-scroll');
+        const statsTable = el('table','aio-quick-table aio-stats-table');
+        statsScroll.append(statsTable);
+        const statsPager = el('div','aio-pagination');
+        const statsCenterBox = el('div','aio-stats-center-box');
+        const statsCenterSearch = input('search','Leitstellen suchen …');
+        const statsCenterList = el('div','aio-source-grid');
+        const statsCenterAll = button('Alle Treffer');
+        const statsCenterNone = button('Treffer abwählen');
+        const statsCenterCount = el('span','aio-muted');
+        statsCenterBox.append(statsCenterSearch,row(statsCenterAll,statsCenterNone,statsCenterCount),statsCenterList);
+        const statsCenters = new Set();
+        let statsSnapshot = null, statsLoading = false, statsIndex = 0, statsSort = 1, statsAscending = false;
+        let statsRows = [], statsHeaders = [], statsBuildingNames = new Map(), statsVehicleNames = new Map();
+        const statsOrganization = type => {
+            if ([0,1,18].includes(type)) return 'Feuerwehr';
+            if ([6,8,13,19,29].includes(type)) return 'Polizei';
+            if ([11,17,24].includes(type)) return 'BePol';
+            if ([2,3,4,5,12,15,20,21,25,26,28].includes(type)) return 'Rettungsdienst';
+            if ([9,10].includes(type)) return 'THW';
+            return 'Sonstige';
+        };
+        const statsVehicleOrg = (v,b) => [28,29,74].includes(vehicleType(v)) ? 'Rettungsdienst' :
+            [52,94].includes(vehicleType(v)) ? 'BePol' : statsOrganization(Number(b?.building_type));
+        const statsColors = ['#4c91ce','#5cb85c','#e4a344','#a68bd1','#db7777','#4eb5ad','#8c9aaa','#c4b65d'];
+        statsPage.append(panel('Bestandsstatistik','Rein lesende Auswertung der gemeinsamen IndexedDB. Keine automatischen Spielaktionen oder API-Abfragen.'),
+            row(field('Leitstellen',statsScope),field('Organisation',statsOrg),field('Gebäudetyp',statsBuilding),field('Fahrzeugtyp',statsVehicle)),
+            statsCenterBox,row(field('Auswertung',statsView),field('Gruppierung',statsGroup),statsRefresh,statsExport),
+            statsInfo,statsCards,statsCharts,statsSearch,statsScroll,statsPager);
+        statsCenterBox.hidden = true;
+        statsExport.disabled = true;
+        function statsMatchingCenters() {
+            const q = statsCenterSearch.value.trim().toLocaleLowerCase('de');
+            return centers.filter(c=>!q || String(c.caption??'').toLocaleLowerCase('de').includes(q) || String(c.id).includes(q));
+        }
+        function drawStatsCenters() {
+            statsCenterList.replaceChildren();
+            const fragment = document.createDocumentFragment();
+            for (const c of statsMatchingCenters()) {
+                const check = input('checkbox'), id = Number(c.id);
+                check.checked=statsCenters.has(id);
+                check.onchange=()=>{ if(check.checked)statsCenters.add(id);else statsCenters.delete(id);statsCenterCount.textContent=statsCenters.size+' ausgewählt'; resetStatsPage(); };
+                const label=el('label','aio-source-item');
+                label.append(check,el('span','',c.caption??String(id)));
+                fragment.append(label);
+            }
+            statsCenterList.append(fragment);
+            statsCenterCount.textContent=statsCenters.size+' ausgewählt';
+        }
+        statsCenterSearch.oninput=drawStatsCenters;
+        statsCenterAll.onclick=()=>{ for(const c of statsMatchingCenters())statsCenters.add(Number(c.id));drawStatsCenters();resetStatsPage(); };
+        statsCenterNone.onclick=()=>{ for(const c of statsMatchingCenters())statsCenters.delete(Number(c.id));drawStatsCenters();resetStatsPage(); };
+        function statsSetOptions(control, blank, values) {
+            const previous=control.value;
+            control.replaceChildren(new Option(blank,''),...values.map(([id,name])=>new Option(name,String(id))));
+            if([...control.options].some(o=>o.value===previous))control.value=previous;
+        }
+        async function readStatsCache() {
+            if (statsLoading) return;
+            statsLoading=true;statsRefresh.disabled=true;statsExport.disabled=true;
+            statsInfo.textContent='Lokale Bestandsdaten werden gelesen …';
+            try {
+                const [bs,vs,bt,vt,state]=await Promise.all([
+                    getAllData(db,'buildings'),getAllData(db,'vehicles'),
+                    getAllData(db,'buildingTypes'),getAllData(db,'vehicleTypes'),getSyncState(db,'vehicles')
+                ]);
+                statsBuildingNames=new Map(FALLBACK_BUILDINGS);
+                for(const b of bt)statsBuildingNames.set(Number(b.id),b.caption??'Gebäudetyp '+b.id);
+                statsVehicleNames=new Map(vt.map(v=>[Number(v.id),v.caption??'Fahrzeug '+v.id]));
+                const byId=new Map(bs.map(b=>[Number(b.id),b]));
+                statsSnapshot={bs,vs,byId,complete:Boolean(state?.complete)&&!state?.inProgress,readAt:new Date()};
+                statsSetOptions(statsBuilding,'Alle Gebäudetypen',[...new Map(bs.map(b=>[Number(b.building_type),statsBuildingNames.get(Number(b.building_type))??'Gebäudetyp '+b.building_type]))].sort((a,b)=>a[1].localeCompare(b[1],'de')));
+                statsSetOptions(statsVehicle,'Alle Fahrzeugtypen',[...new Map(vs.map(v=>[vehicleType(v),statsVehicleNames.get(vehicleType(v))??'Fahrzeug '+vehicleType(v)]))].sort((a,b)=>a[1].localeCompare(b[1],'de')));
+                drawStatsCenters();resetStatsPage();
+            } catch(error) {
+                statsSnapshot=null;statsInfo.textContent='Cache konnte nicht gelesen werden: '+error.message;
+                statsCards.replaceChildren();statsCharts.replaceChildren();statsTable.replaceChildren();statsPager.replaceChildren();
+            } finally {statsLoading=false;statsRefresh.disabled=busy;statsExport.disabled=busy||!statsRows.length||!statsSnapshot;}
+        }
+        statsRefresh.onclick=readStatsCache;
+        function resetStatsPage(){statsIndex=0;renderStats();}
+        for(const c of [statsScope,statsOrg,statsBuilding,statsVehicle,statsView,statsGroup])c.onchange=()=>{
+            statsCenterBox.hidden=statsScope.value!=='custom';
+            statsSort=1;statsAscending=false;resetStatsPage();
+        };
+        statsSearch.oninput=()=>{statsIndex=0;drawStatsTable();};
+        function statsCount(map,key,n=1){map.set(key,(map.get(key)??0)+n);}
+        function statsGroupName(b,v=null) {
+            const t=Number(b?.building_type);
+            if(statsGroup.value==='center'){
+                const id=t===7?Number(b.id):centerId(b??{});
+                return statsSnapshot.byId.get(id)?.caption??(id?'Leitstelle '+id:'Ohne Leitstelle');
+            }
+            if(statsGroup.value==='org')return v?statsVehicleOrg(v,b):statsOrganization(t);
+            return v?(statsVehicleNames.get(vehicleType(v))??'Fahrzeug '+vehicleType(v)):(statsBuildingNames.get(t)??'Gebäudetyp '+t);
+        }
+        function statsCard(label,value){
+            const card=el('div','aio-summary-item');
+            card.append(el('small','',label),el('strong','',String(value)));statsCards.append(card);
+        }
+        function statsChart(title,map,pie=false){
+            const section=el('section','aio-stats-chart');
+            section.append(el('h3','',title));
+            let entries=[...map].filter(([,n])=>n>0).sort((a,b)=>b[1]-a[1]);
+            if(!entries.length){section.append(el('p','aio-muted','Keine Daten für diese Auswahl.'));statsCharts.append(section);return;}
+            const total=entries.reduce((a,x)=>a+x[1],0);
+            if(entries.length>10)entries=[...entries.slice(0,9),['Weitere',entries.slice(9).reduce((a,x)=>a+x[1],0)]];
+            const layout=el('div','aio-stats-chart-layout'),legend=el('div','aio-stats-legend');
+            if(pie){
+                let angle=0;
+                const stops=entries.map(([,n],i)=>{const start=angle;angle+=100*n/total;return statsColors[i%statsColors.length]+' '+start+'% '+angle+'%';});
+                const donut=el('div','aio-stats-donut');donut.style.background='conic-gradient('+stops.join(',')+')';
+                const hole=el('div','aio-stats-donut-hole');hole.append(el('strong','',fmt(total)),el('small','','Gesamt'));donut.append(hole);layout.append(donut);
+            }
+            for(const [i,[name,n]] of entries.entries()){
+                const item=el('div','aio-stats-legend-item');
+                const dot=el('span','aio-stats-dot');dot.style.background=statsColors[i%statsColors.length];
+                item.append(dot,el('span','aio-stats-name',name),el('strong','',fmt(n)));
+                if(!pie){const track=el('div','aio-stats-bar-track'),bar=el('div','aio-stats-bar');bar.style.width=(100*n/entries[0][1])+'%';bar.style.background=statsColors[i%statsColors.length];track.append(bar);item.append(track);}
+                legend.append(item);
+            }
+            layout.append(legend);section.append(layout);statsCharts.append(section);
+        }
+        function renderStats(){
+            if(!statsSnapshot)return;
+            const {bs,vs,byId,complete,readAt}=statsSnapshot;
+            const centerSet=statsScope.value==='selected'?selectedCenters:statsCenters;
+            const base=bs.filter(b=>{
+                const t=Number(b.building_type),id=t===7?Number(b.id):centerId(b);
+                return (statsScope.value==='all'||centerSet.has(id))&&(!statsBuilding.value||t===Number(statsBuilding.value));
+            });
+            const baseIds=new Set(base.map(b=>Number(b.id)));
+            const filteredVehicles=vs.filter(v=>{
+                const b=byId.get(Number(v.building_id));
+                return (b?baseIds.has(Number(b.id)):(statsScope.value==='all'&&!statsBuilding.value))&&
+                    (!statsOrg.value||statsVehicleOrg(v,b)===statsOrg.value)&&
+                    (!statsVehicle.value||vehicleType(v)===Number(statsVehicle.value));
+            });
+            const matchingVehicleBuildings=statsVehicle.value?new Set(filteredVehicles.map(v=>Number(v.building_id))):null;
+            const filteredBuildings=base.filter(b=>(!statsOrg.value||statsOrganization(Number(b.building_type))===statsOrg.value)&&(!matchingVehicleBuildings||matchingVehicleBuildings.has(Number(b.id))));
+            const orgB=new Map(),orgV=new Map(),typeB=new Map(),typeV=new Map(),groupsB=new Map(),groupsV=new Map(),groupsStaff=new Map(),groupsExt=new Map(),fms=new Map();
+            const centerIds=new Set();let staff=0,staffKnown=0,active=0,extCount=0;
+            for(const b of filteredBuildings){
+                const t=Number(b.building_type),org=statsOrganization(t),name=statsBuildingNames.get(t)??'Gebäudetyp '+t;
+                const key=statsGroupName(b),cid=t===7?Number(b.id):centerId(b);
+                if(cid)centerIds.add(cid);
+                statsCount(orgB,org);statsCount(typeB,name);
+                const g=groupsB.get(key)??{n:0,on:0,off:0,unknown:0,levels:0,levelKnown:0};
+                g.n++;if(b.enabled===true){g.on++;active++;}else if(b.enabled===false)g.off++;else g.unknown++;
+                const level=levelOf(b);if(level!=null){g.levels+=level;g.levelKnown++;}groupsB.set(key,g);
+                const p=knownNumber(b,['personal_count']),target=knownNumber(b,['personal_count_target']);
+                const st=groupsStaff.get(key)??{n:0,p:0,pKnown:0,target:0,tKnown:0};
+                st.n++;if(p!=null){staff+=p;staffKnown++;st.p+=p;st.pKnown++;}if(target!=null){st.target+=target;st.tKnown++;}groupsStaff.set(key,st);
+                for(const ext of Array.isArray(b.extensions)?b.extensions:[]){
+                    const eid=Number(ext.type_id),label=(statsBuildingNames.get(t)??'Typ '+t)+' · '+(ext.caption??extName(t,eid));
+                    const ekey=statsGroup.value==='type'?label:key;
+                    const e=groupsExt.get(ekey)??{n:0,on:0,off:0,unknown:0};e.n++;extCount++;
+                    if(ext.enabled===true)e.on++;else if(ext.enabled===false)e.off++;else e.unknown++;groupsExt.set(ekey,e);
+                }
+            }
+            for(const v of filteredVehicles){
+                const b=byId.get(Number(v.building_id)),org=statsVehicleOrg(v,b),name=statsVehicleNames.get(vehicleType(v))??'Fahrzeug '+vehicleType(v);
+                if(b&&centerId(b))centerIds.add(centerId(b));
+                statsCount(orgV,org);statsCount(typeV,name);
+                const key=statsGroupName(b,v),g=groupsV.get(key)??{n:0,f2:0,f6:0,other:0,unknown:0,crew:0,crewKnown:0,max:0,maxKnown:0};
+                g.n++;const status=statusOf(v);if(status===2)g.f2++;else if(status===6)g.f6++;else if(status==null)g.unknown++;else g.other++;
+                statsCount(fms,status==null?'Unbekannt':'FMS '+status);
+                const crew=vehicleCrew(v),max=vehicleMax(v);if(crew!=null){g.crew+=crew;g.crewKnown++;}if(max!=null){g.max+=max;g.maxKnown++;}groupsV.set(key,g);
+            }
+            statsInfo.textContent='Cache gelesen um '+readAt.toLocaleTimeString('de-DE')+' · '+(complete?'Fahrzeugcache als vollständig markiert':'Fahrzeugcache möglicherweise unvollständig')+' · Gebäude/Personal/Erweiterungen beziehen sich auf Wachentyp, Fahrzeugorganisation auf die Fahrzeugzuordnung. Fehlende API-Werte bleiben unbekannt.';
+            statsCards.replaceChildren();statsCharts.replaceChildren();
+            statsCard('Leitstellen',fmt(centerIds.size));statsCard('Gebäude',fmt(filteredBuildings.length));statsCard('Fahrzeuge im Cache',fmt(filteredVehicles.length));
+            statsCard('Personal (bekannte Werte)',staffKnown?fmt(staff):'–');statsCard('Erweiterungen',fmt(extCount));
+            const view=statsView.value;
+            if(view==='overview'){
+                statsChart('Gebäude nach Organisation',orgB,true);statsChart('Fahrzeuge nach Organisation',orgV,true);
+                statsChart('Häufigste Gebäudetypen',typeB);statsChart('Häufigste Fahrzeugtypen',typeV);
+                const keys=new Set([...orgB.keys(),...orgV.keys()]);
+                statsHeaders=['Organisation','Gebäude','Fahrzeuge'];
+                statsRows=[...keys].map(k=>[k,orgB.get(k)??0,orgV.get(k)??0]);
+            }else if(view==='buildings'){
+                statsChart('Gebäudebestand',new Map([...groupsB].map(([k,g])=>[k,g.n])));
+                statsChart('Gebäudestatus',new Map([['Aktiv',active],['Inaktiv',[...groupsB.values()].reduce((a,g)=>a+g.off,0)],['Unbekannt',[...groupsB.values()].reduce((a,g)=>a+g.unknown,0)]]),true);
+                statsHeaders=['Gruppe','Gebäude','Aktiv','Inaktiv','Status unbekannt','Ø Ausbaustufe'];
+                statsRows=[...groupsB].map(([k,g])=>[k,g.n,g.on,g.off,g.unknown,g.levelKnown?Math.round(g.levels/g.levelKnown*100)/100:null]);
+            }else if(view==='vehicles'){
+                statsChart('Fahrzeugbestand',new Map([...groupsV].map(([k,g])=>[k,g.n])));statsChart('Fahrzeugstatus (FMS)',fms,true);
+                statsHeaders=['Gruppe','Fahrzeuge','FMS 2','FMS 6','Andere FMS','FMS unbekannt','Besatzung (bekannt)','Max. Personal (bekannt)'];
+                statsRows=[...groupsV].map(([k,g])=>[k,g.n,g.f2,g.f6,g.other,g.unknown,g.crewKnown?g.crew:null,g.maxKnown?g.max:null]);
+            }else if(view==='staff'){
+                statsChart('Personalbestand (bekannte Werte)',new Map([...groupsStaff].map(([k,g])=>[k,g.p])));
+                statsHeaders=['Gruppe','Gebäude','Personal Ist (bekannt)','Personal Soll (bekannt)','Ist bekannt bei','Soll bekannt bei'];
+                statsRows=[...groupsStaff].map(([k,g])=>[k,g.n,g.pKnown?g.p:null,g.tKnown?g.target:null,g.pKnown,g.tKnown]);
+            }else{
+                statsChart('Erweiterungen nach Gruppe',new Map([...groupsExt].map(([k,g])=>[k,g.n])));
+                statsHeaders=['Gruppe','Erweiterungen','Aktiv','Inaktiv','Status unbekannt'];
+                statsRows=[...groupsExt].map(([k,g])=>[k,g.n,g.on,g.off,g.unknown]);
+            }
+            drawStatsTable();
+        }
+        function statsSortedRows(){
+            const q=statsSearch.value.trim().toLocaleLowerCase('de');
+            return statsRows.filter(r=>!q||String(r[0]).toLocaleLowerCase('de').includes(q)).sort((a,b)=>{
+                const x=a[statsSort],y=b[statsSort];if(x==null)return y==null?0:1;if(y==null)return -1;
+                return (typeof x==='number'&&typeof y==='number'?x-y:String(x).localeCompare(String(y),'de',{numeric:true}))*(statsAscending?1:-1);
+            });
+        }
+        function drawStatsTable(){
+            const rows=statsSortedRows(),size=100;
+            statsIndex=Math.min(statsIndex,Math.max(0,Math.ceil(rows.length/size)-1));
+            const head=el('thead'),heading=el('tr'),body=el('tbody');
+            statsHeaders.forEach((name,i)=>{
+                const th=el('th'),sort=button(name+(statsSort===i?(statsAscending?' ▲':' ▼'):''));
+                sort.classList.add('aio-stats-sort');
+                sort.onclick=()=>{statsAscending=statsSort===i?!statsAscending:i===0;statsSort=i;statsIndex=0;drawStatsTable();};
+                th.append(sort);heading.append(th);
+            });
+            head.append(heading);
+            for(const r of rows.slice(statsIndex*size,(statsIndex+1)*size)){
+                const tr=el('tr');
+                r.forEach((v,i)=>{const td=el('td','',v==null?'–':typeof v==='number'?v.toLocaleString('de-DE'):String(v));if(i)td.classList.add('aio-stats-number');tr.append(td);});body.append(tr);
+            }
+            statsTable.replaceChildren(head,body);statsPager.replaceChildren();
+            const prev=button('Zurück'),next=button('Weiter');prev.disabled=busy||statsIndex===0;next.disabled=busy||(statsIndex+1)*size>=rows.length;
+            prev.onclick=()=>{statsIndex--;drawStatsTable();};next.onclick=()=>{statsIndex++;drawStatsTable();};
+            statsPager.append(prev,el('span','',fmt(rows.length)+' Gruppen · Seite '+(statsIndex+1)+' / '+Math.max(1,Math.ceil(rows.length/size))),next);
+            statsExport.disabled=busy||!rows.length;
+        }
+        statsExport.onclick=()=>{
+            if(!statsSnapshot)return;
+            const escapeCell=v=>{
+                if(v==null)return '';
+                if(typeof v==='number')return String(v).replace('.',',');
+                let text=String(v);if(/^[=+\-@\t\r]/.test(text))text="'"+text;
+                return '"'+text.replace(/"/g,'""')+'"';
+            };
+            const csv=[statsHeaders,...statsSortedRows()].map(r=>r.map(escapeCell).join(';')).join('\r\n');
+            const url=URL.createObjectURL(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'}));
+            const link=el('a');link.href=url;link.download='LSS-Statistik-'+statsView.value+'-'+new Date().toISOString().slice(0,10)+'.csv';document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+        };
+
         // ZENTRALE WACHENKONFIGURATION – bestehende Module und Eingaben
         // werden lediglich umgeordnet, nicht neu implementiert.
         function configurationSection(title, ids, nodes, manualId = null) {
@@ -9738,6 +9995,26 @@ const KNOWN_VEHICLES = new Map([
             }
             #nilspe-all-in-one .aio-sharing-log { min-height: 0; max-height: 240px; }
             #nilspe-all-in-one .aio-sharing-log:empty { display: none; }
+            #nilspe-all-in-one .aio-stats-charts {
+                display:grid;grid-template-columns:repeat(auto-fit,minmax(350px,1fr));gap:10px;margin:12px 0;
+            }
+            #nilspe-all-in-one .aio-stats-chart {border:1px solid #8885;border-radius:5px;padding:12px;min-width:0;}
+            #nilspe-all-in-one .aio-stats-chart h3 {font-size:14px;margin:0 0 12px;}
+            #nilspe-all-in-one .aio-stats-chart-layout {display:flex;align-items:center;gap:14px;flex-wrap:wrap;}
+            #nilspe-all-in-one .aio-stats-donut {width:140px;height:140px;border-radius:50%;display:grid;place-items:center;flex:0 0 140px;}
+            #nilspe-all-in-one .aio-stats-donut-hole {width:100px;height:100px;border-radius:50%;background:#4c4c4c;color:#fff;display:flex;flex-direction:column;justify-content:center;align-items:center;}
+            #nilspe-all-in-one .aio-stats-donut-hole strong {font-size:17px;}
+            #nilspe-all-in-one .aio-stats-legend {flex:1;min-width:150px;display:grid;gap:6px;}
+            #nilspe-all-in-one .aio-stats-legend-item {display:grid;grid-template-columns:10px minmax(0,1fr) auto;gap:6px;align-items:center;font-size:12px;}
+            #nilspe-all-in-one .aio-stats-dot {width:9px;height:9px;border-radius:2px;}
+            #nilspe-all-in-one .aio-stats-name {overflow-wrap:anywhere;}
+            #nilspe-all-in-one .aio-stats-bar-track {grid-column:2/4;height:7px;background:#8882;border-radius:3px;overflow:hidden;}
+            #nilspe-all-in-one .aio-stats-bar {height:100%;border-radius:3px;}
+            #nilspe-all-in-one .aio-stats-sort {background:transparent!important;color:inherit!important;border:0!important;box-shadow:none!important;text-align:left;padding:0!important;font-size:12px;white-space:normal;}
+            #nilspe-all-in-one .aio-stats-number {text-align:right;font-variant-numeric:tabular-nums;}
+            #nilspe-all-in-one .aio-stats-center-box {margin:8px 0;}
+            #nilspe-all-in-one .aio-stats-center-box .aio-source-grid {max-height:200px;}
+            #nilspe-all-in-one .aio-stats-table {min-width:600px;}
             #nilspe-all-in-one .aio-unused-column { visibility: hidden; }
             #nilspe-all-in-one .aio-summary {
                 display: grid;
