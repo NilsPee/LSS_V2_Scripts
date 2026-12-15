@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.5
+ // @version      0.6.0-beta.6
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.5';
+    const VERSION = '0.6.0-beta.6';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -2990,7 +2990,43 @@ const KNOWN_VEHICLES = new Map([
             updateExtensionRows(); invalidate();
         };
 
+        let draggedExtension = null;
+        let extensionDropTarget = null;
+        function clearExtensionDrag() {
+            if (draggedExtension) draggedExtension.classList.remove('aio-dragging');
+            if (extensionDropTarget) extensionDropTarget.classList.remove('aio-drop-before','aio-drop-after');
+            draggedExtension = null;
+            extensionDropTarget = null;
+        }
+        extensionList.addEventListener('dragover', event => {
+            if (!draggedExtension || busy || orchestrating) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = 'move';
+            const bounds = extensionList.getBoundingClientRect();
+            if (event.clientY < bounds.top + 32) extensionList.scrollTop -= 14;
+            else if (event.clientY > bounds.bottom - 32) extensionList.scrollTop += 14;
+            const target = event.target.closest('.aio-extension[data-type]');
+            if (extensionDropTarget) extensionDropTarget.classList.remove('aio-drop-before','aio-drop-after');
+            extensionDropTarget = target && target !== draggedExtension ? target : null;
+            if (extensionDropTarget) {
+                const rect = target.getBoundingClientRect();
+                target.classList.add(event.clientY < rect.top + rect.height / 2 ? 'aio-drop-before' : 'aio-drop-after');
+            }
+        });
+        extensionList.addEventListener('drop', event => {
+            if (!draggedExtension || busy || orchestrating) return;
+            event.preventDefault();
+            const target = event.target.closest('.aio-extension[data-type]');
+            if (target && target !== draggedExtension) {
+                const rect = target.getBoundingClientRect();
+                extensionList.insertBefore(draggedExtension, event.clientY < rect.top + rect.height / 2 ? target : target.nextElementSibling);
+                updateExtensionRows();
+                invalidate();
+            }
+            clearExtensionDrag();
+        });
         function drawExtensions(saved = []) {
+            clearExtensionDrag();
             extensionList.replaceChildren();
 
             if (!buildingType.value) {
@@ -3094,7 +3130,19 @@ const KNOWN_VEHICLES = new Map([
                     invalidate();
                 };
                 const arrows = el('div','aio-compact-arrows');
-                arrows.append(up,down);
+                const handle = el('span','aio-drag-handle','⠿');
+                handle.title = 'Erweiterung ziehen und an gewünschter Stelle ablegen';
+                handle.draggable = true;
+                handle.addEventListener('dragstart', event => {
+                    if (busy || orchestrating) { event.preventDefault(); return; }
+                    draggedExtension = line;
+                    line.classList.add('aio-dragging');
+                    event.dataTransfer.effectAllowed = 'move';
+                    event.dataTransfer.setData('text/plain',String(id));
+                    if (event.dataTransfer.setDragImage) event.dataTransfer.setDragImage(line,12,12);
+                });
+                handle.addEventListener('dragend',clearExtensionDrag);
+                arrows.append(handle,up,down);
                 line.append(arrows);
                 up.addEventListener('click',updateExtensionRows);
                 down.addEventListener('click',updateExtensionRows);
@@ -8594,6 +8642,23 @@ const KNOWN_VEHICLES = new Map([
             head.append(label, state);
             const body = el('div', 'aio-config-body');
             body.append(...nodes);
+            // Gemeinsamer kompakter Modulrahmen. Vorhandene Controls,
+            // Vorschauen und Handler bleiben unverändert.
+            for (const node of body.children) {
+                if (node.classList.contains('aio-panel')) {
+                    const heading = node.querySelector('h2');
+                    if (heading) {
+                        if (ids.length > 1 && heading.textContent !== title) heading.classList.add('aio-module-subheading');
+                        else heading.hidden = true;
+                    }
+                    node.classList.add('aio-module-intro');
+                }
+                if (node.classList.contains('aio-row')) {
+                    const fields = [...node.children].filter(child => child.classList.contains('aio-field'));
+                    node.classList.add(fields.length ? 'aio-module-fields' : 'aio-module-actions');
+                }
+                if (node.tagName === 'PRE') node.classList.add('aio-module-log');
+            }
             details.append(head, body);
             const active = () => ids.some(id => queuedCorePhases.has(id)) ||
                 (manualId && queuedManualModules.has(manualId));
@@ -9434,7 +9499,7 @@ const KNOWN_VEHICLES = new Map([
 
             #nilspe-all-in-one .aio-extension {
                 display: grid;
-                grid-template-columns: 35px minmax(170px,1fr) 65px 145px 80px;
+                grid-template-columns: 35px minmax(170px,1fr) 65px 145px 105px;
                 gap: 8px;
                 align-items: center;
                 padding: 7px 9px;
@@ -9480,6 +9545,50 @@ const KNOWN_VEHICLES = new Map([
             #nilspe-all-in-one .aio-extension select,
             #nilspe-all-in-one .aio-vehicle select,
             #nilspe-all-in-one .aio-vehicle input { width: 100%; min-width: 0; height: 28px; margin: 0; }
+            #nilspe-all-in-one .aio-drag-handle {
+                cursor: grab; user-select: none; font-size: 19px;
+                line-height: 24px; padding: 0 4px; opacity: .8;
+            }
+            #nilspe-all-in-one .aio-drag-handle:active { cursor: grabbing; }
+            #nilspe-all-in-one .aio-extension.aio-dragging { opacity: .45; }
+            #nilspe-all-in-one .aio-extension.aio-drop-before { box-shadow: inset 0 3px #5cb85c; }
+            #nilspe-all-in-one .aio-extension.aio-drop-after { box-shadow: inset 0 -3px #5cb85c; }
+            #nilspe-all-in-one .aio-config-modules .aio-config-section {
+                margin: 8px 0; padding: 9px 12px;
+            }
+            #nilspe-all-in-one .aio-config-modules .aio-config-summary {
+                padding: 3px 0 7px; border-bottom: 1px solid #8884;
+                font-size: 13px;
+            }
+            #nilspe-all-in-one .aio-config-modules .aio-config-body { padding-top: 6px; }
+            #nilspe-all-in-one .aio-config-body > .aio-module-intro {
+                border: 0; padding: 0; margin: 3px 0 7px; background: transparent;
+            }
+            #nilspe-all-in-one .aio-module-intro p { margin: 0; }
+            #nilspe-all-in-one .aio-module-intro .aio-module-subheading { font-size: 12px; margin: 7px 0 2px; font-weight: 600; }
+            #nilspe-all-in-one .aio-config-body > .aio-module-fields {
+                gap: 6px 12px; margin: 5px 0; align-items: flex-end;
+            }
+            #nilspe-all-in-one .aio-config-body .aio-field { margin: 0; gap: 3px; }
+            #nilspe-all-in-one .aio-config-body .aio-field > span { font-size: 12px; }
+            #nilspe-all-in-one .aio-config-body .aio-field > input:not([type="checkbox"]),
+            #nilspe-all-in-one .aio-config-body .aio-field > select {
+                height: 28px; min-height: 28px; padding: 3px 6px;
+            }
+            #nilspe-all-in-one .aio-config-body > .aio-module-actions {
+                gap: 5px; margin: 6px 0; align-items: center;
+            }
+            #nilspe-all-in-one .aio-config-body > .aio-row button {
+                padding: 3px 9px; min-height: 27px; margin: 0;
+            }
+            #nilspe-all-in-one .aio-config-body > p { margin: 5px 0; }
+            #nilspe-all-in-one .aio-config-body .aio-module-log,
+            #nilspe-all-in-one .aio-config-modules > .aio-config-section > .aio-log {
+                min-height: 0; max-height: 240px; padding: 7px 9px; margin: 6px 0;
+            }
+            #nilspe-all-in-one .aio-module-log:empty { display: none; }
+            #nilspe-all-in-one .aio-config-body .aio-source-panel { margin: 6px 0; }
+            #nilspe-all-in-one .aio-config-body .aio-source-grid { max-height: 220px; }
             #nilspe-all-in-one .aio-unused-column { visibility: hidden; }
             #nilspe-all-in-one .aio-summary {
                 display: grid;
