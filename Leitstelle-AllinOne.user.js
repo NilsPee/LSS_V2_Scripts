@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.19
+ // @version      0.6.0-beta.20
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.19';
+    const VERSION = '0.6.0-beta.20';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -29,7 +29,7 @@
     const BUILDING_DELAY = 20;
     const CONFIRM_DELAYS = [0, 300, 500];
 
-    const PLAN_MAX_AGE = 5 * 60 * 1000;
+    const PLAN_MAX_AGE = 30 * 60 * 1000;
 
     const TAB_GROUPS = [
         {
@@ -8161,7 +8161,7 @@ const KNOWN_VEHICLES = new Map([
         const manualOrder = [
             'quickSettings', 'sharing', 'tool:move', 'tool:rename', 'tool:staff',
             'tool:activate', 'tool:deactivate', 'vehicleStatus', 'trailer',
-            'vehicleDelete', 'tool:delete'
+            'vehicleDelete', 'refit', 'tool:delete'
         ];
 
         function manualStatus(id) {
@@ -8169,7 +8169,7 @@ const KNOWN_VEHICLES = new Map([
                 : id.startsWith('tool:') ? toolsStatus
                 : id === 'vehicleDelete' ? vehicleDeleteStatus
                 : id === 'vehicleStatus' ? vehicleStatusText
-                : id === 'trailer' ? trailerStatus : shareStatus;
+                : id === 'refit' ? refitStatus : id === 'trailer' ? trailerStatus : shareStatus;
         }
 
         function manualProgressFill(id) {
@@ -8177,7 +8177,7 @@ const KNOWN_VEHICLES = new Map([
                 : id.startsWith('tool:') ? toolsProgressFill
                 : id === 'vehicleDelete' ? vehicleDeleteFill
                 : id === 'vehicleStatus' ? vehicleStatusFill
-                : id === 'trailer' ? trailerFill : shareFill;
+                : id === 'refit' ? refitFill : id === 'trailer' ? trailerFill : shareFill;
         }
 
         function durationText(seconds) {
@@ -8210,6 +8210,7 @@ const KNOWN_VEHICLES = new Map([
                 controls: controls.map(node => node.type === 'checkbox'
                     ? node.checked : node.value),
                 sourceCenters: [...sourceCenterIds].sort((a,b) => a-b),
+                refit: queuedManualModules.has('refit') ? refitSignature() : null,
                 quick: queuedManualModules.has('quickSettings')
                     ? quickChanges() : null
             });
@@ -8237,6 +8238,9 @@ const KNOWN_VEHICLES = new Map([
                 (manualIds.length > 1 || coreIds.size || recruitEnabled.checked)) {
                 throw new Error('Wachen löschen muss aus Sicherheitsgründen ' +
                     'allein im Gesamtlauf stehen.');
+            }
+            if (has('refit') && (has('vehicleDelete') || has('vehicleStatus') || has('trailer') || coreIds.has('vehicle') || coreIds.has('max') || coreIds.has('crew'))) {
+                throw new Error('Fahrzeugumrüstung bitte getrennt von Fahrzeugkauf, Fahrzeugstatus, Personalzuweisung, Maximalpersonal, Anhängerzuweisung und Fahrzeuglöschung ausführen.');
             }
             if (has('vehicleDelete') && (has('vehicleStatus') || has('trailer') ||
                 ['vehicle', 'max', 'crew'].some(id => coreIds.has(id)))) {
@@ -8299,7 +8303,7 @@ const KNOWN_VEHICLES = new Map([
                         throw new Error(`${module.title}: Vorschau fehlgeschlagen. ` +
                             'Modulmeldung prüfen.');
                     }
-                    manual.push({ id, title: module.title, count });
+                    manual.push({ id, title: module.title, count, ...(id==='refit'?{snapshot}: {}) });
                     log(`${module.title}: ${fmt(count)} offene Aufgaben.`);
                 }
                 totalPlan = {
@@ -8426,7 +8430,8 @@ const KNOWN_VEHICLES = new Map([
                     if (overallStopRequested) break;
                     if (!item.count) continue;
                     const module = manualModules.get(item.id);
-                    await module.preview.onclick();
+                    if(item.id==='refit')refitPlan=item.snapshot;
+                    else await module.preview.onclick();
                     const fresh = module.snapshot();
                     if (!fresh) {
                         log(`FEHLER ${module.title}: Vorschau vor Start ` +
@@ -8972,12 +8977,14 @@ const KNOWN_VEHICLES = new Map([
         refitNewOptions.hidden=true;
         let refitLimits=new Map(),refitInputs=new Map(),refitLoadedType='';
         const refitPreview=button('Vorschau');
-        const refitRun=button('Umrüstung starten','warning');
+        const refitRun=button('Starten','primary');
+        const refitProgress=el('div','aio-preview-progress');
+        const refitFill=el('div','aio-preview-fill');refitProgress.append(refitFill);
         const refitStatus=el('p','aio-muted','Fahrzeugtyp und Spielvorlage auswählen.');
         const refitLog=el('pre','aio-log aio-module-log');
-        const refitNodes=[panel('Fahrzeugumrüstung','Einzelausführung · Nur FMS 2 · Nur Credits · Prüfung der aktuellen Fahrzeugwerte.'),
+        const refitNodes=[panel('Fahrzeugumrüstung','Nur FMS 2 · Nur Credits · Prüfung der aktuellen Fahrzeugwerte.'),
             row(field('Fahrzeugtyp',refitType),field('Umrüstvorlage',refitTemplate),refitLoad,field('Sollanzahl je Wache',refitTarget)),
-            refitEditor,refitNewOptions,row(refitPreview,refitRun),refitStatus,refitLog];
+            refitEditor,refitNewOptions,row(refitPreview,refitRun),refitStatus,refitProgress,refitLog];
         let refitPlan=null;
         const refitFields={cabin_size:'#vehicle-attr-max-personnel',water_tank_capacity:'#vehicle-attr-water-amount',pump_capacity:'#vehicle-attr-pump-amount',foam_capacity:'#vehicle-attr-foam-amount'};
         function clearRefit(){refitPlan=null;refitRun.disabled=true;}
@@ -9116,8 +9123,8 @@ const KNOWN_VEHICLES = new Map([
             return Object.keys(values).length===form.limits.size&&Object.entries(values).every(([k,n])=>{const l=form.limits.get(k);return l&&n>=l.min&&n<=l.max&&(n===l.value||(n-l.min)%l.step===0);});
         }
         refitPreview.onclick=async()=>{
-            if(busy||orchestrating)return;
-            clearRefit();cancelled=false;setBusy(true,true);refitLog.textContent='';
+            if(busy)return;
+            clearRefit();cancelled=false;setBusy(true,true);refitLog.textContent='';refitFill.style.width='0%';
             try{
                 const target=Number(refitTarget.value),type=Number(refitType.value),template=refitTemplate.value;
                 if(!refitType.value||!template||!Number.isSafeInteger(target)||target<1)throw Error('Typ, Vorlage und Sollanzahl prüfen.');
@@ -9134,6 +9141,7 @@ const KNOWN_VEHICLES = new Map([
                 for(const b of stations){
                     if(cancelled)throw Error('Vorschau abgebrochen.');
                     refitStatus.textContent='Prüfe Wache '+(++index)+' / '+stations.length;
+                    refitFill.style.width=Math.round(index/stations.length*100)+'%';
                     const scan=await refitScan(b,type,values);
                     complete+=scan.done;runningCount+=scan.running;
                     if(scan.uncertain){blocked++;continue;}
@@ -9154,22 +9162,24 @@ const KNOWN_VEHICLES = new Map([
             }catch(e){clearRefit();refitStatus.textContent='Fehler: '+e.message;}finally{setBusy(false);}
         };
         refitRun.onclick=async()=>{
-            if(busy||orchestrating||!refitPlan)return;
+            if(busy||!refitPlan)return;
             const plan=refitPlan;
-            if(plan.signature!==refitSignature()||Date.now()-plan.time>PLAN_MAX_AGE){clearRefit();refitStatus.textContent='Vorschau veraltet – erneut prüfen.';return;}
-            if(!plan.tasks.length||!window.confirm(fmt(plan.tasks.length)+' kostenpflichtige Umrüstungen mit Credits starten? Gesamtpreis wird derzeit nicht berechnet.'))return;
-            clearRefit();cancelled=false;setBusy(true,true);
+            if(plan.signature!==refitSignature()||(!orchestrating&&Date.now()-plan.time>PLAN_MAX_AGE)){clearRefit();refitStatus.textContent='Vorschau veraltet – erneut prüfen.';return;}
+            if(!plan.tasks.length)return;
+            clearRefit();cancelled=false;setBusy(true,true);refitFill.style.width='0%';
             let done=0,errors=0;
             try{
                 if(!plan.custom){
                     const current=await refitValues(plan.template);
                     if(JSON.stringify(Object.entries(current).sort())!==JSON.stringify(Object.entries(plan.values).sort()))throw Error('Vorlage geändert – neue Vorschau erforderlich.');
                 }
+                const stationChecks=new Map();
                 for(const task of plan.tasks){
-                    if(cancelled)break;
+                    if(cancelled||overallStopRequested&&orchestrating)break;
                     const b=buildingById.get(task.building);
                     if(!b)throw Error('Wache nicht gefunden.');
-                    const scan=await refitScan(b,plan.type,plan.values);
+                    let scan=stationChecks.get(task.building);
+                    if(!scan){scan=await refitScan(b,plan.type,plan.values);stationChecks.set(task.building,scan);}
                     if(scan.uncertain||scan.done+scan.running>=plan.target||!scan.candidates.includes(task.id))throw Error('Bestand geändert oder unklar – neue Vorschau erforderlich.');
                     const form=await refitForm(task.id);
                     if(!form?.commit||(plan.custom?!refitAllowed(form,plan.values):!form.templates.some(o=>o.value===plan.template)))throw Error('Credits-Formular oder Umrüstoptionen geändert.');
@@ -9189,12 +9199,14 @@ const KNOWN_VEHICLES = new Map([
                         if(refitRunning(refitRows(await fetchPage('/buildings/'+task.building)).get(task.id),task.id)){verified=true;break;}
                     }
                     if(!verified)throw Error('Start nicht bestätigt – keine automatische Wiederholung.');
+                    scan.running++;scan.candidates=scan.candidates.filter(id=>id!==task.id);
                     done++;log('Umrüstung gestartet: '+task.id);
+                    refitFill.style.width=Math.round(done/plan.tasks.length*100)+'%';
                     refitStatus.textContent=fmt(done)+' / '+fmt(plan.tasks.length)+' gestartet';
                     await sleep(ACTION_DELAY);
                 }
             }catch(e){errors++;log('Umrüstung: '+e.message);refitLog.textContent+='\nFehler: '+e.message;}
-            finally{refitStatus.textContent=fmt(done)+' gestartet · '+fmt(errors)+' Fehler'+(cancelled?' · angehalten':'')+' · neue Vorschau erforderlich';setBusy(false);}
+            finally{refitStatus.textContent=fmt(done)+' gestartet · '+fmt(errors)+' Fehler'+(cancelled?' · angehalten':'')+' · neue Vorschau erforderlich';finishModule('Fahrzeugumrüstung',done,errors,cancelled);cancelled=false;setBusy(false);}
         };
 
         // ZENTRALE WACHENKONFIGURATION – bestehende Module und Eingaben
@@ -9320,6 +9332,7 @@ const KNOWN_VEHICLES = new Map([
         if (split < 1) throw new Error('Fahrzeugwerkzeuge konnten nicht getrennt werden.');
         sections.push(configurationSection('Fahrzeuge löschen', [], vehicleToolsNodes.slice(0,split), 'vehicleDelete'));
         sections.push(configurationSection('Fahrzeugstatus', [], vehicleToolsNodes.slice(split), 'vehicleStatus'));
+        registerManualModule('refit','Fahrzeugumrüstung',refitPreview,refitRun,()=>refitPlan,p=>p?.tasks.length??0);
         sections.push(configurationSection('Fahrzeugumrüstung', [], refitNodes, 'refit'));
         const recruiterSection = configurationSection('Pol-/BePo-Werber', [], [...recruitersPage.children], 'recruit');
         recruiterSection.active = () => recruitEnabled.checked;
@@ -9383,7 +9396,7 @@ const KNOWN_VEHICLES = new Map([
             recruitEnabled.checked = confirmedActions.has('recruit');
             syncRecruitType();
             for (const id of actionBoxes.keys()) {
-                if (id === 'recruit' || id === 'refit') continue;
+                if (id === 'recruit') continue;
                 const queue = corePhaseIds.includes(id) ? queuedCorePhases : queuedManualModules;
                 if (confirmedActions.has(id)) queue.add(id); else queue.delete(id);
             }
@@ -9405,7 +9418,6 @@ const KNOWN_VEHICLES = new Map([
                 if (add) add.textContent = selected ? 'Aus Gesamtlauf entfernen' : 'Zum Gesamtlauf';
             }
             for (const section of sections) {
-                if(section.ids.includes('refit')){section.state.textContent='Einzelausführung (Beta)';continue;}
                 section.state.textContent = (section === recruiterSection ? recruitEnabled.checked : section.active()) ? 'Im Gesamtlauf' : 'Einzelausführung';
             }
         }
