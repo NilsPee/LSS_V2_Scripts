@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.21
+ // @version      0.6.0-beta.22
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.21';
+    const VERSION = '0.6.0-beta.22';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -8971,9 +8971,10 @@ const KNOWN_VEHICLES = new Map([
         const refitTarget=input('number','1');refitTarget.value='1';refitTarget.min='1';
         const refitLoad=button('Umrüstoptionen laden');
         const refitEditor=el('div','aio-refit-editor');
-        const refitName=input('text','Name der neuen Umrüstung');
+        const refitName=input('text','Pflichtfeld – mindestens 2 Zeichen');
+        refitName.minLength=2;
         const refitReusable=input('checkbox');
-        const refitNewOptions=row(field('Name der Umrüstung',refitName),field('Als Spielvorlage speichern',refitReusable));
+        const refitNewOptions=row(field('Name der Umrüstung *',refitName),field('Als Spielvorlage speichern',refitReusable));
         refitNewOptions.hidden=true;
         let refitLimits=new Map(),refitInputs=new Map(),refitLoadedType='';
         const refitPreview=button('Vorschau');
@@ -9131,7 +9132,8 @@ const KNOWN_VEHICLES = new Map([
                 const stations=selectedToolBuildings();if(!stations.length)throw Error('Wachen auswählen.');
                 await refitReadVehicleCache();
                 const custom=template==='custom';
-                if(custom&&(refitLoadedType!==refitType.value||!refitInputs.size||refitName.value.trim().length<2))throw Error('Umrüstoptionen laden und Namen (mindestens 2 Zeichen) eingeben.');
+                if(custom&&refitName.value.trim().length<2)throw Error('Bitte einen Namen für die Umrüstung eingeben (mindestens 2 Zeichen).');
+                if(custom&&(refitLoadedType!==refitType.value||!refitInputs.size))throw Error('Bitte zuerst die Umrüstoptionen für den gewählten Fahrzeugtyp laden.');
                 const values=custom?Object.fromEntries([...refitInputs].map(([k,v])=>{
                     const n=Number(v.value),l=refitLimits.get(k);
                     if(v.value===''||!Number.isSafeInteger(n)||n<l.min||n>l.max||(n!==l.value&&(n-l.min)%l.step!==0))throw Error('Ungültiger Zielwert: '+l.label);
