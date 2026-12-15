@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.13
+ // @version      0.6.0-beta.14
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.13';
+    const VERSION = '0.6.0-beta.14';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -8664,7 +8664,7 @@ const KNOWN_VEHICLES = new Map([
         // STATISTIK – ausschließlich lesende Auswertung des lokalen Caches
         // =================================================
         const statsPage = pages.get('stats');
-        const statsScope = select([['all','Alle Leitstellen'],['selected','Ausgewählte Leitstellen'],['custom','Eigene Auswahl']]);
+        const statsScope = select([['all','Alle Leitstellen'],['selected','Ausgewählte Leitstellen']]);
         const statsOrg = select([['','Alle Organisationen'],...['Feuerwehr','Polizei','BePol','Rettungsdienst','THW','Sonstige'].map(x=>[x,x])]);
         const statsBuilding = select([['','Alle Gebäudetypen']]);
         const statsVehicle = select([['','Alle Fahrzeugtypen']]);
@@ -8680,14 +8680,6 @@ const KNOWN_VEHICLES = new Map([
         const statsTable = el('table','aio-quick-table aio-stats-table');
         statsScroll.append(statsTable);
         const statsPager = el('div','aio-pagination');
-        const statsCenterBox = el('div','aio-stats-center-box');
-        const statsCenterSearch = input('search','Leitstellen suchen …');
-        const statsCenterList = el('div','aio-source-grid');
-        const statsCenterAll = button('Alle Treffer');
-        const statsCenterNone = button('Treffer abwählen');
-        const statsCenterCount = el('span','aio-muted');
-        statsCenterBox.append(statsCenterSearch,row(statsCenterAll,statsCenterNone,statsCenterCount),statsCenterList);
-        const statsCenters = new Set();
         let statsSnapshot = null, statsLoading = false, statsIndex = 0, statsSort = 1, statsAscending = false;
         let statsRows = [], statsHeaders = [], statsBuildingNames = new Map(), statsVehicleNames = new Map();
         const statsOrganization = type => {
@@ -8703,31 +8695,9 @@ const KNOWN_VEHICLES = new Map([
         const statsColors = ['#4c91ce','#5cb85c','#e4a344','#a68bd1','#db7777','#4eb5ad','#8c9aaa','#c4b65d'];
         statsPage.append(panel('Bestandsstatistik','Rein lesende Auswertung der gemeinsamen IndexedDB. Keine automatischen Spielaktionen oder API-Abfragen.'),
             row(field('Leitstellen',statsScope),field('Organisation',statsOrg),field('Gebäudetyp',statsBuilding),field('Fahrzeugtyp',statsVehicle)),
-            statsCenterBox,row(field('Auswertung',statsView),field('Gruppierung',statsGroup),statsRefresh,statsExport),
+            row(field('Auswertung',statsView),field('Gruppierung',statsGroup),statsRefresh,statsExport),
             statsInfo,statsCards,statsCharts,statsSearch,statsScroll,statsPager);
-        statsCenterBox.hidden = true;
         statsExport.disabled = true;
-        function statsMatchingCenters() {
-            const q = statsCenterSearch.value.trim().toLocaleLowerCase('de');
-            return centers.filter(c=>!q || String(c.caption??'').toLocaleLowerCase('de').includes(q) || String(c.id).includes(q));
-        }
-        function drawStatsCenters() {
-            statsCenterList.replaceChildren();
-            const fragment = document.createDocumentFragment();
-            for (const c of statsMatchingCenters()) {
-                const check = input('checkbox'), id = Number(c.id);
-                check.checked=statsCenters.has(id);
-                check.onchange=()=>{ if(check.checked)statsCenters.add(id);else statsCenters.delete(id);statsCenterCount.textContent=statsCenters.size+' ausgewählt'; resetStatsPage(); };
-                const label=el('label','aio-source-item');
-                label.append(check,el('span','',c.caption??String(id)));
-                fragment.append(label);
-            }
-            statsCenterList.append(fragment);
-            statsCenterCount.textContent=statsCenters.size+' ausgewählt';
-        }
-        statsCenterSearch.oninput=drawStatsCenters;
-        statsCenterAll.onclick=()=>{ for(const c of statsMatchingCenters())statsCenters.add(Number(c.id));drawStatsCenters();resetStatsPage(); };
-        statsCenterNone.onclick=()=>{ for(const c of statsMatchingCenters())statsCenters.delete(Number(c.id));drawStatsCenters();resetStatsPage(); };
         function statsSetOptions(control, blank, values) {
             const previous=control.value;
             control.replaceChildren(new Option(blank,''),...values.map(([id,name])=>new Option(name,String(id))));
@@ -8749,7 +8719,7 @@ const KNOWN_VEHICLES = new Map([
                 statsSnapshot={bs,vs,byId,complete:Boolean(state?.complete)&&!state?.inProgress,readAt:new Date()};
                 statsSetOptions(statsBuilding,'Alle Gebäudetypen',[...new Map(bs.map(b=>[Number(b.building_type),statsBuildingNames.get(Number(b.building_type))??'Gebäudetyp '+b.building_type]))].sort((a,b)=>a[1].localeCompare(b[1],'de')));
                 statsSetOptions(statsVehicle,'Alle Fahrzeugtypen',[...new Map(vs.map(v=>[vehicleType(v),statsVehicleNames.get(vehicleType(v))??'Fahrzeug '+vehicleType(v)]))].sort((a,b)=>a[1].localeCompare(b[1],'de')));
-                drawStatsCenters();resetStatsPage();
+                resetStatsPage();
             } catch(error) {
                 statsSnapshot=null;statsInfo.textContent='Cache konnte nicht gelesen werden: '+error.message;
                 statsCards.replaceChildren();statsCharts.replaceChildren();statsTable.replaceChildren();statsPager.replaceChildren();
@@ -8758,7 +8728,6 @@ const KNOWN_VEHICLES = new Map([
         statsRefresh.onclick=readStatsCache;
         function resetStatsPage(){statsIndex=0;renderStats();}
         for(const c of [statsScope,statsOrg,statsBuilding,statsVehicle,statsView,statsGroup])c.onchange=()=>{
-            statsCenterBox.hidden=statsScope.value!=='custom';
             statsSort=1;statsAscending=false;resetStatsPage();
         };
         statsSearch.oninput=()=>{statsIndex=0;drawStatsTable();};
@@ -8802,7 +8771,7 @@ const KNOWN_VEHICLES = new Map([
         function renderStats(){
             if(!statsSnapshot)return;
             const {bs,vs,byId,complete,readAt}=statsSnapshot;
-            const centerSet=statsScope.value==='selected'?selectedCenters:statsCenters;
+            const centerSet=selectedCenters;
             const base=bs.filter(b=>{
                 const t=Number(b.building_type),id=t===7?Number(b.id):centerId(b);
                 return (statsScope.value==='all'||centerSet.has(id))&&(!statsBuilding.value||t===Number(statsBuilding.value));
@@ -8851,8 +8820,8 @@ const KNOWN_VEHICLES = new Map([
             statsCard('Personal (bekannte Werte)',staffKnown?fmt(staff):'–');statsCard('Erweiterungen',fmt(extCount));
             const view=statsView.value;
             if(view==='overview'){
-                statsChart('Gebäude nach Organisation',orgB,true);statsChart('Fahrzeuge nach Organisation',orgV,true);
-                statsChart('Häufigste Gebäudetypen',typeB);statsChart('Häufigste Fahrzeugtypen',typeV);
+                statsChart('Gebäude nach Organisation',orgB,true);statsChart('Häufigste Gebäudetypen',typeB);
+                statsChart('Fahrzeuge nach Organisation',orgV,true);statsChart('Häufigste Fahrzeugtypen',typeV);
                 const keys=new Set([...orgB.keys(),...orgV.keys()]);
                 statsHeaders=['Organisation','Gebäude','Fahrzeuge'];
                 statsRows=[...keys].map(k=>[k,orgB.get(k)??0,orgV.get(k)??0]);
@@ -9996,8 +9965,9 @@ const KNOWN_VEHICLES = new Map([
             #nilspe-all-in-one .aio-sharing-log { min-height: 0; max-height: 240px; }
             #nilspe-all-in-one .aio-sharing-log:empty { display: none; }
             #nilspe-all-in-one .aio-stats-charts {
-                display:grid;grid-template-columns:repeat(auto-fit,minmax(350px,1fr));gap:10px;margin:12px 0;
+                display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:12px 0;
             }
+            @media (max-width: 760px) { #nilspe-all-in-one .aio-stats-charts { grid-template-columns: minmax(0,1fr); } }
             #nilspe-all-in-one .aio-stats-chart {border:1px solid #8885;border-radius:5px;padding:12px;min-width:0;}
             #nilspe-all-in-one .aio-stats-chart h3 {font-size:14px;margin:0 0 12px;}
             #nilspe-all-in-one .aio-stats-chart-layout {display:flex;align-items:center;gap:14px;flex-wrap:wrap;}
