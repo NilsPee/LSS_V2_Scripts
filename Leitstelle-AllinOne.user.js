@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.29
+ // @version      1.0.0-rc.1
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.29';
+    const VERSION = '1.0.0-rc.1';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -787,7 +787,7 @@ const KNOWN_VEHICLES = new Map([
         );
     }
 
-    async function toggleBuilding(id) {
+    async function toggleBuilding(id, beforeToggle) {
         const doc = await fetchPage(
             `/buildings/${id}`
         );
@@ -804,6 +804,7 @@ const KNOWN_VEHICLES = new Map([
             );
         }
 
+        beforeToggle();
         const response = await fetch(link.href, {
             credentials: 'same-origin',
             headers: {
@@ -1788,9 +1789,8 @@ const KNOWN_VEHICLES = new Map([
                 item.status = 'done';
             }
 
-            if (!stopped) {
-                item.done = item.total;
-            }
+            // Auch bei unerwartetem vorzeitigem Ende nur gemeldete Aufgaben zählen.
+            if (!stopped && item.done < item.total) item.status = 'warning';
 
             if (item.status === 'done') {
                 item.current.textContent =
@@ -2062,7 +2062,7 @@ const KNOWN_VEHICLES = new Map([
             }
 
             startButton.disabled =
-                value || !prepared || preparedScope !== 'total';
+                value || orchestrating || !totalPlan?.taskTotal;
 
             stopButton.disabled =
                 !isRun || cancelled;
@@ -2102,6 +2102,9 @@ const KNOWN_VEHICLES = new Map([
             refitRun.disabled = value || !refitPlan?.tasks.length;
             shareRun.disabled = value || !shareSnapshot;
 
+            recruitType.disabled = true;
+            statsRefresh.disabled = value || statsLoading;
+            statsExport.disabled = value || statsLoading || !statsSnapshot;
             syncRecruitFields();
             quickUpdateButtons();
         }
@@ -3839,8 +3842,6 @@ const KNOWN_VEHICLES = new Map([
         // =================================================
 
         const runPage = pages.get('run');
-        const includeCore = input('checkbox');
-        includeCore.checked = false;
         const corePhaseIds = ['level', 'extensions', 'state', 'vehicle', 'max', 'crew'];
         const queuedCorePhases = new Set();
         const queuedManualModules = new Set();
@@ -3880,7 +3881,6 @@ const KNOWN_VEHICLES = new Map([
         }
 
         function updateQueuedModules() {
-            includeCore.checked = queuedCorePhases.size > 0;
             const names = corePhaseIds.filter(id => queuedCorePhases.has(id))
                 .map(id => PHASES.find(phase => phase.id === id).title);
             if (recruitEnabled.checked) names.push('Personal verschieben');
@@ -4947,6 +4947,7 @@ const KNOWN_VEHICLES = new Map([
                 log(`${phaseIds.length} benötigte Arbeitsphasen erstellt.`);
 
             } catch (error) {
+                invalidate();
                 moduleError('Vorschau', previewStep, error, planText);
                 setStatus(`Vorschau fehlgeschlagen · ${previewStep}`);
             } finally {
@@ -4961,9 +4962,7 @@ const KNOWN_VEHICLES = new Map([
 
         function check() {
             if (cancelled) {
-                throw new Error(
-                    'Ablauf angehalten.'
-                );
+                throw new DOMException('Ablauf angehalten.', 'AbortError');
             }
         }
 
@@ -5170,32 +5169,16 @@ const KNOWN_VEHICLES = new Map([
             }
 
             if (stage === 'state' && job.buildingEnabled != null) {
-                let needsChange = true;
-
-                if (job.checkEnabled) {
-                    const live =
-                        await liveBuilding(id);
-
-                    if (
-                        typeof live.enabled !==
-                        'boolean'
-                    ) {
-                        throw new Error(
-                            'Gebäudestatus unbekannt.'
-                        );
-                    }
-
-                    needsChange =
-                        live.enabled !==
-                        job.buildingEnabled;
-                }
-
-                if (needsChange) {
+                // Der Spiel-Link schaltet um. Ein inzwischen passender Status muss erhalten bleiben.
+                const live = await liveBuilding(id);
+                check();
+                if (typeof live.enabled !== 'boolean') throw new Error('Gebäudestatus unbekannt.');
+                if (live.enabled !== job.buildingEnabled) {
                     await act(
                         job.buildingEnabled
                             ? 'Gebäude aktivieren'
                             : 'Gebäude deaktivieren',
-                        () => toggleBuilding(id)
+                        () => toggleBuilding(id, check)
                     );
 
                     await confirmChange(
@@ -5335,7 +5318,7 @@ const KNOWN_VEHICLES = new Map([
                     `${entry.before} → ${actual} · ` +
                     `Soll ${entry.expected}`
                 );
-                if (!entry.confirmed) planIssue('vehicle', entry.buildingId, entry.name, 'Soll ' + entry.expected + ' · Ist ' + actual + ' · Kauf nicht bestätigt');
+                    if (!entry.confirmed) planIssue('vehicle', entry.buildingId, entry.name, 'Soll ' + entry.expected + ' · Ist ' + actual + ' · Kauf nicht bestätigt');
             }
             const missing = [...ledger.values()].filter(entry => !entry.confirmed);
             if (missing.length) {
@@ -5555,6 +5538,7 @@ const KNOWN_VEHICLES = new Map([
                             );
                         }
                     } catch (exception) {
+                        if (cancelled && exception.name === 'AbortError') return;
                         error = true;
                         planIssue('max', task.buildingId, task.name + ' #' + task.vehicleId, exception.message);
                         onError('Maximalpersonal', detail, exception);
@@ -5654,6 +5638,7 @@ const KNOWN_VEHICLES = new Map([
                         check
                     );
                 } catch (exception) {
+                    if (cancelled && exception.name === 'AbortError') break;
                     error = true;
                     planIssue('crew', task.buildingId, task.name + ' #' + task.vehicleId, exception.message);
                     onError('Personalzuweisung', detail, exception);
@@ -5840,6 +5825,7 @@ const KNOWN_VEHICLES = new Map([
                                     try {
                                         await runBuildingJob(job, ledger, stage);
                                     } catch (exception) {
+                                        if (cancelled && exception.name === 'AbortError') break;
                                         planIssue(stage, job.id, workingOn, exception.message);
                                         failed++;
                                         error = true;
@@ -6596,8 +6582,9 @@ const KNOWN_VEHICLES = new Map([
                     throw new Error('Aktueller Gebäudestatus unbekannt.');
                 }
 
+                if (cancelled) return false;
                 if (current.enabled !== item.desired) {
-                    await toggleBuilding(item.id);
+                    await toggleBuilding(item.id, check);
                     await confirmChange(
                         async () => (await liveBuilding(item.id)).enabled,
                         enabled => enabled === item.desired,
@@ -6611,6 +6598,7 @@ const KNOWN_VEHICLES = new Map([
             if (kind === 'delete') {
                 const current = await liveBuilding(item.id);
 
+                if (cancelled) return false;
                 if (String(current.caption ?? current.name ?? '') !==
                     String(item.before)) {
                     throw new Error(
@@ -6651,7 +6639,8 @@ const KNOWN_VEHICLES = new Map([
                     }
                 }
 
-                if (item.needsAutomatic && !cancelled) {
+                if (item.needsAutomatic) {
+                    if (cancelled) return false;
                     const href = staffRows?.get(item.id)?.href ||
                         `/buildings/${item.id}/hire_do/automatic`;
 
@@ -6752,6 +6741,7 @@ const KNOWN_VEHICLES = new Map([
             }
 
             const staffRows = staffCenterRows;
+            let partialStaffUpdate = false;
             clearToolPreview();
             cancelled = false;
             setBusy(true, true);
@@ -6781,11 +6771,16 @@ const KNOWN_VEHICLES = new Map([
                                 `${toolTitles[kind]}: ${index + 1}/` +
                                 `${plan.length} gestartet · ${label}`;
                             try {
-                                await toolRequest(kind, item, staffRows);
+                                if (await toolRequest(kind, item, staffRows) === false) {
+                                    if (kind === 'staff' && item.needsTarget) partialStaffUpdate = true;
+                                    log('Angehalten · ' + label + ' · Auftrag nicht vollständig ausgeführt.');
+                                    break;
+                                }
                                 done++;
                                 log(`OK ${toolTitles[kind]} ${label}: ` +
                                     `${item.before} → ${item.after}`);
                             } catch (error) {
+                                if (cancelled && error.name === 'AbortError') break;
                                 failed++;
                                 planIssue('tool:' + kind, item.id, item.after ?? toolTitles[kind], error.message);
                                 log(`FEHLER ${toolTitles[kind]} ${label}: ` +
@@ -6808,7 +6803,7 @@ const KNOWN_VEHICLES = new Map([
                     `${failed} Fehler${cancelled ? ', angehalten' : ''}.`);
 
                 invalidate();
-                if (done || failed) await afterBuildingChanges();
+                if (done || failed || partialStaffUpdate) await afterBuildingChanges();
                 toolsStatus.textContent += cancelled
                     ? ' · angehalten'
                     : ' · abgeschlossen';
@@ -7022,6 +7017,7 @@ const KNOWN_VEHICLES = new Map([
 
                         const payload = await currentResponse.json();
                         const current = payload.result ?? payload;
+                        if (cancelled) break;
 
                         if (Number(current.id) !== item.id ||
                             Number(current.building_id) !== item.buildingId ||
@@ -8665,6 +8661,7 @@ const KNOWN_VEHICLES = new Map([
                         }
 
                         for (const href of hrefs) {
+                            check();
                             const response = await fetch(
                                 new URL(href, location.origin).href, {
                                     credentials: 'same-origin',
@@ -8681,6 +8678,7 @@ const KNOWN_VEHICLES = new Map([
 
                         success++;
                     } catch (error) {
+                        if (cancelled && error.name === 'AbortError') break;
                         errors++;
                         planIssue('sharing', item.id, item.type, error.message);
                         log(`FEHLER Freigaben · Gebäude ${item.id} ` +
@@ -8874,8 +8872,11 @@ const KNOWN_VEHICLES = new Map([
                 if (vehicleDataExpired()) {
                     await readVehicleChanges();
                 }
-                const plan = vehicleStatusPlan();
-                vehicleStatusSnapshot = vehicleStatusSignature(plan);
+                const signature = vehicleStatusSignature(vehicleStatusPlan());
+                if (!runRefresh.purchases && signature !== JSON.stringify(snapshot)) {
+                    throw new Error('Fahrzeugstatus seit der Vorschau geändert. Bitte neu planen.');
+                }
+                vehicleStatusSnapshot = signature;
             } else if (id === 'trailer') {
                 // Änderungen nach Käufen berücksichtigen. Keine zweite Fahrzeug-Synchronisierung.
                 trailerSnapshot = runRefresh.purchases
@@ -8920,6 +8921,10 @@ const KNOWN_VEHICLES = new Map([
             const coreIds = new Set(queuedCorePhases);
             const hasCore = coreIds.size || recruitEnabled.checked;
             try {
+                if (selectionDirty && (confirmedActions.size || hasCore ||
+                    manualIds.some(id => actionBoxes.has(id)) || !manualIds.length)) {
+                    throw new Error('Modulauswahl geändert. Bitte unter Einstellungen zuerst „Auswahl übernehmen“ anklicken.');
+                }
                 checkTotalConflicts(manualIds, coreIds);
                 if (!hasCore && !manualIds.length) {
                     throw new Error('Erst ein Modul über „Zum Gesamtlauf“ hinzufügen.');
@@ -8928,7 +8933,7 @@ const KNOWN_VEHICLES = new Map([
                 if (hasCore) {
                     await previewCore();
                     coreSnapshot = prepared;
-                    if (!coreSnapshot) throw new Error(
+                    if (!coreSnapshot) throw new Error(planText.textContent ||
                         'Kauf-/Personalvorschau fehlgeschlagen. Protokoll prüfen.');
                 } else {
                     invalidate();
@@ -8961,7 +8966,7 @@ const KNOWN_VEHICLES = new Map([
                             ? ' Davon ' + snapshot.result.missing + ' ohne freies Zugfahrzeug.' : ''));
                 }
                 totalPlan = {
-                    createdAt: Date.now(), coreSnapshot, manual,
+                    createdAt: coreSnapshot?.createdAt ?? Date.now(), coreSnapshot, manual,
                     settings: totalSettingsSignature(),
                     selection: JSON.stringify({
                         centers: [...selectedCenters].sort((a, b) => a - b),
@@ -8991,7 +8996,9 @@ const KNOWN_VEHICLES = new Map([
                 startButton.disabled = true;
                 totalProgressBar.hidden = true;
                 totalProgressText.textContent = '';
+                schedule.hidden = true;
                 moduleError('Gesamtvorschau', 'Planung', error, planText);
+                setStatus(planText.textContent);
             } finally {
                 previewReads = null;
             }
@@ -9368,7 +9375,7 @@ const KNOWN_VEHICLES = new Map([
         rebuildBuildingCache.onclick = () => manualRefresh('rebuild');
 
         for (const [pageId, pageNode] of pages) {
-            if (['buildingTools', 'vehicleTools', 'trailers',
+            if (['stats', 'run', 'buildingTools', 'vehicleTools', 'trailers',
                 'recruiters', 'sharing', 'quickSettings'].includes(pageId)) {
                 continue;
             }
@@ -9388,7 +9395,7 @@ const KNOWN_VEHICLES = new Map([
 
             pageNode.addEventListener(
                 'change', event => {
-                    if (![quickSearch]
+                    if (![quickSearch, centerSearch, stationSearch]
                         .includes(event.target)) {
                         invalidate();
                         drawSummary();
@@ -10197,7 +10204,7 @@ const KNOWN_VEHICLES = new Map([
             saveCurrentSettings();
         };
         function syncConfigurationSelection() {
-            for (const [id, box] of actionBoxes) {
+            for (const id of actionBoxes.keys()) {
                 const selected = id === 'recruit' ? recruitEnabled.checked : queuedCorePhases.has(id) || queuedManualModules.has(id);
                 if (id === 'recruit') recruitAdd.textContent = selected ? 'Aus Gesamtlauf entfernen' : 'Zum Gesamtlauf';
                 // Modulauswahl ist unabhängig von der Freigabe zum Gesamtlauf.
@@ -10632,15 +10639,11 @@ const KNOWN_VEHICLES = new Map([
                 `${fmt(centers.length)} Leitstellen verfügbar.`
             );
 
-            log(`v${VERSION}: Dynamische Arbeitsphasen aktiviert.`);
+            log(`LSS All in One v${VERSION} · bereit`);
 
             log(
-                'Leere Phasen springen sofort auf 100 %.'
-            );
-
-            log(
-                'Delays: 100 ms Aktionen · 20 ms Wachen · ' +
-                'Bestätigung 0/300/500 ms.'
+                `Pausen: ${ACTION_DELAY} ms je Aktion · ${BUILDING_DELAY} ms je Wache · ` +
+                `Bestätigung nach ${CONFIRM_DELAYS.join('/')} ms.`
             );
 
             setStatus('Bereit');
