@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      1.0.0-rc.2
+ // @version      1.0.0-rc.3
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '1.0.0-rc.2';
+    const VERSION = '1.0.0-rc.3';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -7712,13 +7712,16 @@ const KNOWN_VEHICLES = new Map([
             ['untrained', 'Ohne Ausbildung'],
             ['mixed', 'Mit Ausbildung']
         ]);
+        // Schlüssel, Feldbeschriftung und abweichende Namen in der Personalliste.
         const recruitCourses = [
-            ['zugfuehrer', 'Zugführer (leBefKw)'],
-            ['hundertschaftsfuehrer', 'Hundertschaftsführer (FüKw)'],
+            ['zugfuehrer', 'Zugführer (leBefKw)', 'Zugführer'],
+            ['hundertschaftsfuehrer', 'Hundertschaftsführer (FüKw)', 'Hundertschaftsführer'],
             ['wasserwerfer', 'Wasserwerfer'],
             ['sek', 'SEK'],
             ['mek', 'MEK'],
-            ['hundefuehrer', 'Hundeführer']
+            ['hundefuehrer', 'Hundeführer', 'Hundeführer (Schutzhund)'],
+            ['lautsprecheroperator', 'Lautsprecheroperator (LauKw)', 'Lautsprecheroperator'],
+            ['reiterstaffel', 'Reiterstaffel']
         ];
         const recruitTarget = input('number', '110');
         const recruitGoals = new Map([
@@ -7960,18 +7963,9 @@ const KNOWN_VEHICLES = new Map([
             recruitList
         );
 
-        const recruitEducationAliases = new Map([
-            ['zugfuehrer', ['Zugführer', 'Zugführer (leBefKw)']],
-            ['hundertschaftsfuehrer', [
-                'Hundertschaftsführer', 'Hundertschaftsführer (FüKw)'
-            ]],
-            ['wasserwerfer', ['Wasserwerfer']],
-            ['sek', ['SEK']],
-            ['mek', ['MEK']],
-            ['hundefuehrer', [
-                'Hundeführer', 'Hundeführer (Schutzhund)'
-            ]]
-        ]);
+        const recruitEducationAliases = new Map(
+            recruitCourses.map(([key, ...names]) => [key, names])
+        );
 
         function normalizeEducation(value) {
             return String(value ?? '')
