@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      1.0.0-rc.1
+ // @version      1.0.0-rc.2
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '1.0.0-rc.1';
+    const VERSION = '1.0.0-rc.2';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -1682,8 +1682,6 @@ const KNOWN_VEHICLES = new Map([
                 item.eta.textContent = '';
             }
             if (scheduleRunning && item.status !== 'pending') {
-                const b = boards.get(id);
-                if (b) b.total = item.total;
                 paintBoard({ id, status: item.status, total: item.total, done: Math.max(0, item.done - item.errors),
                     errors: item.errors, note: id === 'recruit' && item.transfers ?
                         item.transfers.confirmed + '/' + item.transfers.expected + ' Übernahmen bestätigt' : '' });
@@ -4108,6 +4106,9 @@ const KNOWN_VEHICLES = new Map([
             const state = row.status === 'warning' ? 'failed' : row.status;
             const status = {running:'Läuft', pending:'Wartet', stopped:'Angehalten',
                 done:'Fertig', failed:'Fehler', skipped:'Kein Bedarf', blocked:'Nicht gestartet'}[state] ?? state;
+            if (state === 'running' && b.startedAt == null) b.startedAt = performance.now();
+            b.total = row.total;
+            b.processed = Math.min(row.total, row.done + (row.errors || 0));
             b.node.dataset.state = state;
             b.badge.textContent = status;
             b.count.textContent = fmt(row.done) + ' / ' + fmt(row.total) + ' ' + b.unit + ' erfolgreich' +
@@ -4167,9 +4168,24 @@ const KNOWN_VEHICLES = new Map([
         let globalIssues = { issues: [] };
         function planStep(id, site, task) {
             if (!scheduleRunning) return;
+            if (id !== currentModule) planText.textContent = '';
             currentModule = id;
             workingOn = task;
-            liveStep.textContent = [boards.get(id)?.title, site && buildingLabel(site), task].filter(Boolean).join(' · ');
+            const title = boards.get(id)?.title;
+            liveStep.textContent = [title, site && buildingLabel(site), task === title ? '' : task]
+                .filter(Boolean).join(' · ');
+        }
+
+        // Die Schätzung beginnt bei jedem Modul neu. Künftige Module haben noch keine Messwerte.
+        function moduleProgressText(board, now) {
+            if (!board || board.node.dataset.state !== 'running' || !board.total) return '';
+            const { processed, total, unit, startedAt } = board;
+            const label = 'Aktuelles Modul · ' + fmt(processed) + ' / ' + fmt(total) + ' ' + unit + ' bearbeitet';
+            if (processed >= total) return label;
+            if (processed < Math.min(3, total - 1) || !processed || startedAt == null)
+                return label + ' · Restzeit wird ermittelt';
+            const seconds = (now - startedAt) / 1000 / processed * (total - processed);
+            return label + ' · Restzeit im Modul ca. ' + durationText(Math.max(1, seconds));
         }
 
         function manualDone(id, ok, errors) {
@@ -4221,6 +4237,7 @@ const KNOWN_VEHICLES = new Map([
         }
 
         function setPhase(message) {
+            if (scheduleRunning) return;
             phaseText.textContent = message;
             setStatus(message);
         }
@@ -5318,7 +5335,7 @@ const KNOWN_VEHICLES = new Map([
                     `${entry.before} → ${actual} · ` +
                     `Soll ${entry.expected}`
                 );
-                    if (!entry.confirmed) planIssue('vehicle', entry.buildingId, entry.name, 'Soll ' + entry.expected + ' · Ist ' + actual + ' · Kauf nicht bestätigt');
+                if (!entry.confirmed) planIssue('vehicle', entry.buildingId, entry.name, 'Soll ' + entry.expected + ' · Ist ' + actual + ' · Kauf nicht bestätigt');
             }
             const missing = [...ledger.values()].filter(entry => !entry.confirmed);
             if (missing.length) {
@@ -5333,69 +5350,36 @@ const KNOWN_VEHICLES = new Map([
         function createPersonnelQueue(
             snapshot,
             ledger,
-            phaseOneSuccessful,
+            failedBuildings, failedPurchases,
             verificationFailed
         ) {
             const tasks = [];
 
             for (const job of snapshot.jobs) {
-                if (!job.hasPersonnel) {
+                if (!job.hasPersonnel) continue;
+                if (failedBuildings.has(job.id) && !failedPurchases.has(job.id)) {
+                    log('Personal übersprungen: ' + buildingLabel(job.id) + ' · Gebäudeaktion fehlgeschlagen.');
                     continue;
                 }
 
-                /* Reine Personalaufträge benötigen keine Gebäude- oder
-                 * Kaufphase. Fehlerhafte Gebäudeaktionen sperren hingegen
-                 * die abhängigen Personalaufträge dieser Wache. */
+                const purchaseBlocked = failedPurchases.has(job.id) ||
+                    (verificationFailed && job.purchases.length > 0) ||
+                    job.purchases.some(p => !ledger.get(purchaseKey(job.id, p.type))?.confirmed);
 
-                const phaseOneOkay =
-                    !job.hasPhaseOne ||
-                    phaseOneSuccessful.has(job.id);
-
-                if (!phaseOneOkay) {
-                    log(
-                        `Personal übersprungen: ${buildingLabel(job.id)} · ` +
-                        'Gebäude- oder Kaufaktion nicht erfolgreich.'
-                    );
-
-                    continue;
-                }
-
-                const hasPurchases =
-                    job.purchases.length > 0;
-
-                if (
-                    hasPurchases &&
-                    verificationFailed
-                ) {
-                    log(
-                        `Personal übersprungen: ${buildingLabel(job.id)} · ` +
-                        'Fahrzeugprüfung fehlgeschlagen.'
-                    );
-
-                    continue;
-                }
-
-                const failedPurchase =
-                    job.purchases.some(purchase => {
-                        const entry = ledger.get(
-                            purchaseKey(
-                                job.id,
-                                purchase.type
-                            )
-                        );
-
-                        return (
-                            !entry ||
-                            !entry.confirmed
-                        );
-                    });
-
-                if (failedPurchase) {
-                    log(
-                        `Personal übersprungen: ${buildingLabel(job.id)} · ` +
-                        'Fahrzeugkauf nicht bestätigt.'
-                    );
-
+                if (purchaseBlocked) {
+                    // Nur schon in der Vorschau enthaltene Fahrzeuge derselben Wache und desselben Typs.
+                    // Keine neuen IDs, keine Besatzungsänderung und kein weiterer Kaufversuch.
+                    const existing = job.personnel.filter(t => t.maxNeeded && !t.isNew);
+                    if (existing.length) {
+                        const local = new Map(vehiclesAt(job.id).map(v => [Number(v.id), vehicleType(v)]));
+                        for (const task of existing) {
+                            if (local.get(task.vehicleId) !== Number(task.vehicleType)) {
+                                log('Maximalpersonal: Fahrzeug #' + task.vehicleId + ' nicht mehr an dieser Wache oder anderer Typ.');
+                                continue;
+                            }
+                            tasks.push({ ...task, crewNeeded: false });
+                        }
+                    }
                     continue;
                 }
 
@@ -5754,7 +5738,7 @@ const KNOWN_VEHICLES = new Map([
             showPhaseCards(snapshot.phaseIds);
 
             const ledger = new Map();
-            const phaseOneSuccessful = new Set();
+            const failedPurchases = new Set();
             const runErrors = [];
 
             let failed = 0;
@@ -5830,6 +5814,7 @@ const KNOWN_VEHICLES = new Map([
                                         failed++;
                                         error = true;
                                         failedBuildings.add(job.id);
+                                        if (stage === 'vehicle') failedPurchases.add(job.id);
                                         runErrors.push(
                                             `${config.title} · ${detail}: ` +
                                             exception.message
@@ -5848,12 +5833,6 @@ const KNOWN_VEHICLES = new Map([
                             finishPhase(stage, cancelled);
 
                             if (cancelled) break;
-                        }
-
-                        for (const job of snapshot.buildingJobs) {
-                            if (!failedBuildings.has(job.id)) {
-                                phaseOneSuccessful.add(job.id);
-                            }
                         }
 
                         // =================================
@@ -5886,6 +5865,14 @@ const KNOWN_VEHICLES = new Map([
                                     exception.message
                                 );
                             }
+                            if (scheduleRunning) {
+                                const phase = progressCards.vehicle;
+                                const missing = phase.unconfirmed || 0;
+                                paintBoard({ id: 'vehicle', total: phase.total,
+                                    done: Math.max(0, phase.done - phase.errors - missing),
+                                    errors: phase.errors + (verificationFailed ? missing || 1 : 0),
+                                    status: verificationFailed ? 'failed' : phase.status });
+                            }
                         } else if (snapshot.phaseIds.includes('vehicle')) {
                             log(
                                 'Kein Fahrzeugkauf durchgeführt. ' +
@@ -5909,10 +5896,28 @@ const KNOWN_VEHICLES = new Map([
                             ? createPersonnelQueue(
                                 snapshot,
                                 ledger,
-                                phaseOneSuccessful,
+                                failedBuildings, failedPurchases,
                                 verificationFailed
                             )
                             : [];
+
+                        if (hasPersonnelPhases && scheduleRunning && (failedBuildings.size || snapshot.phaseIds.includes('vehicle'))) {
+                            // Kaufabhängige Vorschau durch die tatsächlich eingeplanten Aufträge ersetzen.
+                            const bySite = new Map();
+                            for (const task of tasks) {
+                                const id = task.buildingId;
+                                if (!bySite.has(id)) bySite.set(id, { id, personnel: [], personnelAfterPurchase: [] });
+                                bySite.get(id).personnel.push(task);
+                            }
+                            const actual = { ids: snapshot.ids, jobs: [...bySite.values()] };
+                            for (const id of ['max', 'crew']) {
+                                const board = boards.get(id);
+                                if (!board || !snapshot.phaseIds.includes(id)) continue;
+                                board.total = tasks.filter(task => task[id + 'Needed']).length;
+                                showDemand(board, planGroups(id, actual));
+                                paintBoard({ id, total: board.total, done: 0, status: board.total ? 'pending' : 'skipped' });
+                            }
+                        }
 
                         if (hasPersonnelPhases) {
                             log('\n--- Personalplanung ---');
@@ -9038,6 +9043,8 @@ const KNOWN_VEHICLES = new Map([
                 parts.join('\n'))) return;
             orchestrating = true;
             scheduleRunning = true;
+            phaseText.textContent = planText.textContent = '';
+            setStatus('Gesamtlauf läuft');
             showTab('run');
             planStep('', null, 'Gesamtlauf wird vorbereitet …');
             totalProgressText.scrollIntoView({ block: 'start' });
@@ -9078,14 +9085,12 @@ const KNOWN_VEHICLES = new Map([
                 }
                 totalProgressFill.style.width = plan.taskTotal
                     ? `${Math.round(processed / plan.taskTotal * 100)}%` : '0%';
-                const elapsed = (performance.now() - startedAt) / 1000;
-                const remaining = processed > 0 && processed < plan.taskTotal
-                    ? ` · Restzeit ca. ${durationText(
-                        elapsed / processed * (plan.taskTotal - processed))}`
-                    : '';
-                totalProgressText.textContent = `${fmt(processed)} / ` +
-                    `${fmt(plan.taskTotal)} Aufgaben bearbeitet · Laufzeit ${durationText(elapsed)}${remaining}`;
+                const now = performance.now();
+                planText.textContent = moduleProgressText(boards.get(currentModule), now);
+                totalProgressText.textContent = fmt(processed) + ' / ' + fmt(plan.taskTotal) +
+                    ' Aufgaben bearbeitet · Laufzeit ' + durationText((now - startedAt) / 1000);
             };
+            updateTotalProgress();
             const progressTimer = setInterval(updateTotalProgress, 500);
             try {
                 if (plan.coreSnapshot?.phaseIds.length) {
@@ -9221,13 +9226,13 @@ const KNOWN_VEHICLES = new Map([
                     }
                     done += result.done;
                     errors += result.errors;
-                    updateTotalProgress();
                     Object.assign(activeResult, {
                         done: result.done, errors: result.errors,
                         status: result.stopped ? 'stopped'
                             : result.errors ? 'failed' : 'done'
                     });
                     paintBoard(activeResult);
+                    updateTotalProgress();
                     activeResult = null;
                     if (result.stopped) {
                         overallStopRequested = true;
@@ -9274,9 +9279,10 @@ const KNOWN_VEHICLES = new Map([
                 }
                 const outcome = overallStopRequested ? 'Angehalten' : complete ? 'Abgeschlossen' : 'Mit Fehlern beendet';
                 liveStep.textContent = outcome + ' · Laufzeit ' + durationText((performance.now() - startedAt) / 1000) +
-                    ' · Bedarf laut Vorschau' + (errors ? ' · Fehlerdetails aufklappen' : '');
+                    (errors ? ' · Fehlerdetails aufklappen' : '');
                 phaseText.textContent = '';
-                planText.textContent = outcome;
+                planText.textContent = '';
+                setStatus(outcome);
                 currentModule = '';
                 log('\n--- Gesamtlauf: Ergebnis ---');
                 for (const result of results) {
