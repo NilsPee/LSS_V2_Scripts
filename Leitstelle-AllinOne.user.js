@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.26
+ // @version      0.6.0-beta.27
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.26';
+    const VERSION = '0.6.0-beta.27';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -1169,7 +1169,10 @@ const KNOWN_VEHICLES = new Map([
         let centers = [];
         let vehicleTypes = [];
 
-        let vehicleLoaded = false;
+        // Nur innerhalb derselben Gesamtvorschau gemeinsam nutzen.
+        let previewReads = null;
+        let runRefresh = null;
+        let vehicleReadFrom = null;
         let prepared = null;
         const coreModuleControls = new Map();
         let preparedScope = null;
@@ -1408,17 +1411,19 @@ const KNOWN_VEHICLES = new Map([
         );
 
         const refreshAll = button(
-            'Gebäude komplett + Fahrzeuge aktualisieren',
+            'Gebäude + Fahrzeuge aktualisieren',
             'primary'
         );
 
         const refreshBuildings = button(
-            'Gebäude-API vollständig aktualisieren'
+            'Gebäude-API aktualisieren'
         );
 
         const refreshVehicles = button(
             'Fahrzeug-API aktualisieren'
         );
+        const rebuildBuildingCache = button('Gebäude komplett neu laden');
+        rebuildBuildingCache.title = 'Vollabruf bei fehlenden oder veralteten Gebäudedaten';
 
         const previewButton = button(
             'Vorschau erstellen',
@@ -1446,7 +1451,7 @@ const KNOWN_VEHICLES = new Map([
         apiActions.append(
             refreshAll,
             refreshBuildings,
-            refreshVehicles
+            refreshVehicles, rebuildBuildingCache
         );
 
         footer.append(
@@ -2030,7 +2035,7 @@ const KNOWN_VEHICLES = new Map([
             for (const node of [
                 refreshAll,
                 refreshBuildings,
-                refreshVehicles,
+                refreshVehicles, rebuildBuildingCache,
                 previewButton
             ]) {
                 node.disabled = value;
@@ -2205,6 +2210,55 @@ const KNOWN_VEHICLES = new Map([
             }
         }
 
+        function previewVehicles() {
+            if (!previewReads) return loadVehicles();
+            return previewReads.vehicles ??= loadVehicles();
+        }
+
+        // Im Gesamtlauf erst nach dem letzten Modul synchronisieren.
+        async function afterBuildingChanges() {
+            if (runRefresh) {
+                runRefresh.buildings = true;
+                return;
+            }
+            await loadBuildings(true);
+            refreshStationViews();
+        }
+
+        function refreshStationViews() {
+            for (const id of selectedBuildings) {
+                const building = buildingById.get(Number(id));
+                if (!building || !selectedCenters.has(centerId(building)) ||
+                    Number(building.building_type) !== Number(buildingType.value)) {
+                    selectedBuildings.delete(id);
+                }
+            }
+            drawCenters();
+            drawStations();
+            drawSummary();
+        }
+
+        async function finishRunRefresh(changes) {
+            if (!changes.buildings && !changes.vehicles) return;
+            setBusy(true);
+            try {
+                for (const store of ['buildings', 'vehicles']) {
+                    if (!changes[store]) continue;
+                    try {
+                        if (store === 'buildings') {
+                            await loadBuildings(true);
+                            refreshStationViews();
+                        } else await loadVehicles();
+                    } catch (error) {
+                        moduleError('Abschlussabgleich', store, error, planText);
+                        changes.failed = true;
+                    }
+                }
+            } finally {
+                setBusy(false);
+            }
+        }
+
         async function loadBuildings(force = false) {
             syncBegin('buildings');
 
@@ -2241,18 +2295,13 @@ const KNOWN_VEHICLES = new Map([
             }
         }
 
-        async function loadVehicles(force = false) {
-            if (vehicleLoaded && !force) {
-                return vehicles.length;
-            }
-
+        async function loadVehicles() {
+            const started = Date.now();
             syncBegin('vehicles');
 
             try {
-                const changed = await updateVehiclesV2(
-                    db,
-                    force ? 0 : 300
-                );
+                // maxAge 0 prüft sofort. Die Skriptbasis verwendet bei gültigem Cache "from".
+                const changed = await updateVehiclesV2(db, 0);
 
                 vehicles = await getAllData(
                     db,
@@ -2260,7 +2309,8 @@ const KNOWN_VEHICLES = new Map([
                 );
 
                 rebuildVehicles();
-                vehicleLoaded = true;
+                const state = await getSyncState(db, 'vehicles');
+                vehicleReadFrom = state?.changedSince ?? new Date(started - 1000).toISOString();
 
                 syncDone(
                     'vehicles',
@@ -2273,6 +2323,45 @@ const KNOWN_VEHICLES = new Map([
                 syncFail('vehicles', error);
                 throw error;
             }
+        }
+
+        // Kein Vollabruf und kein getAllData über den gesamten Fuhrpark im laufenden Plan.
+        // Der globale Sync-Cursor gehört der Skriptbasis und bleibt unangetastet.
+        async function readVehicleChanges() {
+            if (!vehicleReadFrom || !Number.isFinite(Date.parse(vehicleReadFrom))) throw new Error('Fahrzeugvorschau fehlt. Bitte neu planen.');
+            const since = vehicleReadFrom;
+            const update = async () => {
+                const started = Date.now();
+                const pages = await fetchAllPages('/api/v2/vehicles', { from: since, limit: 1000 });
+                if (!pages) throw new Error('Fahrzeugänderungen konnten nicht abgerufen werden.');
+                const changes = new Map();
+                for (const page of pages) {
+                    if (!page || typeof page !== 'object') throw new Error('Ungültige Fahrzeugdaten.');
+                    for (const [key, record] of Object.entries(page)) {
+                        const id = Number(record?.id ?? (Array.isArray(page) ? NaN : key));
+                        if (!Number.isSafeInteger(id) || id <= 0 || record?.building_id == null ||
+                            record.vehicle_type == null) throw new Error('Unvollständige Fahrzeugdaten.');
+                        changes.set(id, { ...record, id });
+                    }
+                }
+                if (changes.size) {
+                    await putRecords(db, 'vehicles', [...changes.values()]);
+                    const pending = new Map(changes);
+                    for (let i = 0; i < vehicles.length && pending.size; i++) {
+                        const id = Number(vehicles[i].id);
+                        if (!pending.has(id)) continue;
+                        vehicles[i] = pending.get(id);
+                        pending.delete(id);
+                    }
+                    for (const vehicle of pending.values()) vehicles.push(vehicle);
+                    rebuildVehicles();
+                }
+                vehicleReadFrom = new Date(started - 1000).toISOString();
+                apiCards.vehicles.count.textContent = fmt(vehicles.length);
+                log('Fahrzeug-API: ' + fmt(changes.size) + ' Änderungen übernommen.');
+            };
+            if (navigator.locks?.request) return navigator.locks.request('nilspe-sync:vehicles', update);
+            return update();
         }
 
         function vehiclesAt(id) {
@@ -2795,8 +2884,7 @@ const KNOWN_VEHICLES = new Map([
                         await sleep(ACTION_DELAY);
                     }
                 }));
-                await loadBuildings(true);
-                drawCenters();
+                if (done) await afterBuildingChanges();
             } catch (error) {
                 errors++;
                 moduleError('Leitstellen-Einstellungen',
@@ -4353,7 +4441,7 @@ const KNOWN_VEHICLES = new Map([
 
                 if (template?.vehicles.length) {
                     previewStep = 'Fahrzeug-API abgleichen';
-                    await loadVehicles(true);
+                    await previewVehicles();
                 }
 
                 if (template) {
@@ -4681,7 +4769,7 @@ const KNOWN_VEHICLES = new Map([
             // Der Sammel-Cache wird inkrementell aktualisiert. Gerade
             // gekaufte Erweiterungen deshalb vor dem Kauf am einzelnen
             // Gebäude live prüfen.
-            const liveBefore = await liveBuilding(id);
+            let liveBefore = await liveBuilding(id);
 
             if (!Array.isArray(liveBefore.extensions)) {
                 throw new Error('Live-Erweiterungsbestand unbekannt.');
@@ -4735,6 +4823,7 @@ const KNOWN_VEHICLES = new Map([
                     const current = await liveBuilding(id);
 
                     if (extension(current, rule.type)) {
+                        liveBefore = current;
                         log(`  ${rule.name}: inzwischen vorhanden`);
                         continue;
                     }
@@ -4759,7 +4848,7 @@ const KNOWN_VEHICLES = new Map([
                     () => postCredit(url, 'post')
                 );
 
-                await confirmChange(
+                liveBefore = await confirmChange(
                     () => liveBuilding(id),
                     value =>
                         Boolean(
@@ -4772,7 +4861,7 @@ const KNOWN_VEHICLES = new Map([
             for (const rule of stateRules) {
                 check();
 
-                const live = await liveBuilding(id);
+                const live = liveBefore;
                 const existing = extension(
                     live,
                     rule.type
@@ -4814,7 +4903,7 @@ const KNOWN_VEHICLES = new Map([
                     () => postCredit(url, 'post')
                 );
 
-                await confirmChange(
+                liveBefore = await confirmChange(
                     () => liveBuilding(id),
                     value =>
                         extension(
@@ -4961,7 +5050,8 @@ const KNOWN_VEHICLES = new Map([
                 'Fahrzeug-API synchronisieren'
             );
 
-            await loadVehicles(true);
+            await readVehicleChanges();
+            if (runRefresh) runRefresh.purchases = true;
 
             for (const entry of ledger.values()) {
                 const actual = vehiclesOf(
@@ -4983,6 +5073,10 @@ const KNOWN_VEHICLES = new Map([
                     `${entry.before} → ${actual} · ` +
                     `Soll ${entry.expected}`
                 );
+            }
+            const missing = [...ledger.values()].filter(entry => !entry.confirmed);
+            if (missing.length) {
+                throw new Error(fmt(missing.length) + ' Fahrzeugkäufe nicht bestätigt.');
             }
         }
 
@@ -5510,7 +5604,7 @@ const KNOWN_VEHICLES = new Map([
                         // KAUFBESTÄTIGUNG NUR BEI KÄUFEN
                         // =================================
 
-                        if (ledger.size) {
+                        if ([...ledger.values()].some(entry => entry.requests > 0)) {
                             runStep = 'Fahrzeugkäufe bestätigen';
                             try {
                                 await verifyPurchases(
@@ -5977,8 +6071,13 @@ const KNOWN_VEHICLES = new Map([
             const target = Number(toolsStaffTarget.value);
             const candidates = selectedToolBuildings().filter(building =>
                 needsStaffAction(building, target, toolsAutomatic.checked));
-            const centersToLoad = [...new Set(candidates
-                .map(building => centerId(building)))];
+            const needsHiring = new Map();
+            for (const building of candidates) {
+                const center = centerId(building);
+                needsHiring.set(center, Boolean(needsHiring.get(center) ||
+                    (toolsAutomatic.checked && !hasAutomaticHiring(building))));
+            }
+            const centersToLoad = [...needsHiring.keys()];
             if (centersToLoad.some(id => !id)) {
                 throw new Error('Leitstelle einer Wache nicht bekannt.');
             }
@@ -5991,10 +6090,7 @@ const KNOWN_VEHICLES = new Map([
                 while (!cancelled && next < centersToLoad.length) {
                     const center = centersToLoad[next++];
                     try {
-                        const requireHire = toolsAutomatic.checked &&
-                            candidates.some(building =>
-                                centerId(building) === center &&
-                                !hasAutomaticHiring(building));
+                        const requireHire = needsHiring.get(center);
                         const rows = await loadStaffCenterRows(
                             center, requireHire);
                         for (const [id, state] of rows) result.set(id, state);
@@ -6431,20 +6527,7 @@ const KNOWN_VEHICLES = new Map([
                     `${failed} Fehler${cancelled ? ', angehalten' : ''}.`);
 
                 invalidate();
-                await loadBuildings(true);
-                for (const id of selectedBuildings) {
-                    const building = buildingById.get(Number(id));
-
-                    if (!building ||
-                        !selectedCenters.has(centerId(building)) ||
-                        Number(building.building_type) !==
-                            Number(buildingType.value)) {
-                        selectedBuildings.delete(id);
-                    }
-                }
-                drawCenters();
-                drawStations();
-                drawSummary();
+                if (done || failed) await afterBuildingChanges();
                 toolsStatus.textContent += cancelled
                     ? ' · angehalten'
                     : ' · abgeschlossen';
@@ -6586,7 +6669,7 @@ const KNOWN_VEHICLES = new Map([
 
             try {
                 vehicleDeleteStatus.textContent = 'Fahrzeuge werden abgeglichen …';
-                await loadVehicles(true);
+                await previewVehicles();
                 const plan = vehicleDeletePlan();
 
 
@@ -6705,7 +6788,10 @@ const KNOWN_VEHICLES = new Map([
                 }
 
                 invalidate();
-                await loadVehicles(true);
+                if (success || errors) {
+                    if (runRefresh) runRefresh.vehicles = true;
+                    else await loadVehicles();
+                }
                 vehicleDeleteStatus.textContent += cancelled
                     ? ' · angehalten'
                     : ' · abgeschlossen';
@@ -6844,7 +6930,7 @@ const KNOWN_VEHICLES = new Map([
 
             try {
                 vehicleStatusText.textContent = 'Fahrzeugstatus wird abgeglichen …';
-                await loadVehicles(true);
+                await previewVehicles();
                 const plan = vehicleStatusPlan();
                 vehicleStatusList.textContent = plan.slice(0, 100)
                     .map(item =>
@@ -7192,7 +7278,7 @@ const KNOWN_VEHICLES = new Map([
             setBusy(true, true);
 
             try {
-                await loadVehicles(true);
+                await previewVehicles();
                 const result = await makeTrailerPlan();
                 const lines = [
                     ...result.blocked.map(item => item.station + ' · ' + item.name +
@@ -7960,8 +8046,7 @@ const KNOWN_VEHICLES = new Map([
                 recruitStatus.textContent += cancelled ? ' · angehalten'
                     : errors ? ' · unvollständig' : ' · abgeschlossen';
                 finishPhase('recruit', cancelled);
-                await loadBuildings(true);
-                drawStations();
+                if (totals.confirmed || errors) await afterBuildingChanges();
             } catch (error) {
                 recruitStatus.textContent =
                     `Fehler Personalverschiebung · Ablauf: ${error.message}`;
@@ -8411,7 +8496,7 @@ const KNOWN_VEHICLES = new Map([
 
         function totalSettingsSignature() {
             const controls = [
-                toolsTargetCenter, toolsMoveName, toolsName, toolsStart, toolsDigits,
+                centralPrefix, toolsTargetCenter, toolsMoveName, toolsName, toolsStart, toolsDigits,
                 toolsStaffTarget, toolsAutomatic, toolsDeleteStart,
                 toolsDeleteEvery, vehicleDeleteType, vehicleKeep,
                 vehicleEveryStation, vehicleStatusType, vehicleStatusTarget,
@@ -8472,6 +8557,42 @@ const KNOWN_VEHICLES = new Map([
             }
         }
 
+        // Werkzeuge teilen sich ein Formular. Den jeweils geprüften Plan wiederherstellen,
+        // statt bei jedem Modul die vollständige Vorschau erneut abzurufen.
+        function vehicleDataExpired() {
+            return !vehicleReadFrom || Date.now() - Date.parse(vehicleReadFrom) > 60000;
+        }
+
+        async function restoreManualPlan(item) {
+            const { id, snapshot } = item;
+            if (id.startsWith('tool:')) {
+                toolsSnapshot = JSON.stringify(snapshot);
+                staffCenterRows = item.staffRows ?? new Map();
+            } else if (id === 'sharing') {
+                shareSnapshot = JSON.stringify(snapshot);
+            } else if (id === 'quickSettings') {
+                quickSnapshot = JSON.stringify(snapshot);
+            } else if (id === 'refit') {
+                refitPlan = snapshot;
+            } else if (id === 'vehicleDelete') {
+                // Keine zusätzlichen Löschziele aus einer späteren Bestandsänderung übernehmen.
+                await readVehicleChanges();
+                vehicleDeleteSnapshot = JSON.stringify(snapshot);
+            } else if (id === 'vehicleStatus') {
+                if (vehicleDataExpired()) {
+                    await readVehicleChanges();
+                }
+                const plan = vehicleStatusPlan();
+                vehicleStatusSnapshot = vehicleStatusSignature(plan);
+            } else if (id === 'trailer') {
+                // Änderungen nach Käufen berücksichtigen. Keine zweite Fahrzeug-Synchronisierung.
+                trailerSnapshot = runRefresh.purchases
+                    ? trailerSignature(await makeTrailerPlan()) : JSON.stringify(snapshot);
+            } else {
+                throw new Error('Unbekanntes Modul: ' + item.title);
+            }
+        }
+
         const previewCore = previewButton.onclick;
         const runCore = startButton.onclick;
         const stopCurrent = stopButton.onclick;
@@ -8485,7 +8606,8 @@ const KNOWN_VEHICLES = new Map([
 
         previewButton.onclick = async () => {
             if (previewScope) return previewCore();
-            if (busy || orchestrating) return;
+            if (busy || orchestrating || previewReads) return;
+            previewReads = {};
             overallStopRequested = false;
             totalPlan = null;
             const manualIds = manualOrder.filter(id => queuedManualModules.has(id));
@@ -8514,7 +8636,7 @@ const KNOWN_VEHICLES = new Map([
                     }
                     const module = manualModules.get(id);
                     await module.preview.onclick();
-                    if(id==='refit'&&!module.snapshot())throw new Error(refitStatus.textContent);
+                    if (id === 'refit' && !module.snapshot()) throw new Error(refitStatus.textContent);
                     if (overallStopRequested) {
                         throw new Error('Vorschau angehalten.');
                     }
@@ -8526,7 +8648,8 @@ const KNOWN_VEHICLES = new Map([
                             quickStatus.textContent.trim())))) {
                         throw new Error(`${module.title}: ${manualStatus(id).textContent.trim() || 'Vorschau fehlgeschlagen.'}`);
                     }
-                    manual.push({ id, title: module.title, count, ...(id==='refit'?{snapshot}: {}) });
+                    manual.push({ id, title: module.title, count, snapshot,
+                        staffRows: id === 'tool:staff' ? staffCenterRows : null });
                     log(`${module.title}: ${fmt(count)} offene Aufgaben.` +
                         (id === 'trailer' && snapshot?.result.missing
                             ? ' Davon ' + snapshot.result.missing + ' ohne freies Zugfahrzeug.' : ''));
@@ -8559,6 +8682,8 @@ const KNOWN_VEHICLES = new Map([
                 totalProgressBar.hidden = true;
                 totalProgressText.textContent = '';
                 moduleError('Gesamtvorschau', 'Planung', error, planText);
+            } finally {
+                previewReads = null;
             }
         };
 
@@ -8585,14 +8710,17 @@ const KNOWN_VEHICLES = new Map([
                         'Bitte Gesamtvorschau neu erstellen.'), planText);
                 return;
             }
+            const includesPurchases = plan.coreSnapshot?.phaseIds.includes('vehicle');
             const parts = [
                 ...(plan.coreSnapshot?.phaseIds.map(id =>
                     PHASES.find(phase => phase.id === id)?.title) ?? []),
-                ...plan.manual.filter(item => item.count).map(item => item.title)
+                ...plan.manual.filter(item => item.count || (includesPurchases &&
+                    ['vehicleStatus', 'trailer'].includes(item.id))).map(item => item.title)
             ].filter(Boolean);
             if (!window.confirm(`${parts.length} Module starten?\n\n` +
                 parts.join('\n'))) return;
             orchestrating = true;
+            runRefresh = { buildings: false, vehicles: false, purchases: false };
             overallStopRequested = false;
             suppressCompletion = true;
             startButton.disabled = true;
@@ -8685,6 +8813,7 @@ const KNOWN_VEHICLES = new Map([
                     activeProgress = null;
                     updateTotalProgress();
                     if (core?.stopped) overallStopRequested = true;
+                    if (core?.verificationFailed) runRefresh.purchaseFailed = true;
                     if (!core || core.fatal) {
                         aborted = true;
                         log('Kauf-/Personalphasen fehlgeschlagen. Weitere Module nicht gestartet.');
@@ -8692,11 +8821,28 @@ const KNOWN_VEHICLES = new Map([
                 }
                 for (const item of plan.manual) {
                     if (overallStopRequested || aborted) break;
-                    if (!item.count) continue;
+                    const dependsOnFleet = item.id === 'vehicleStatus' || item.id === 'trailer';
+                    if (!item.count && !(dependsOnFleet && runRefresh.purchases)) continue;
                     activeResult = resultById.get(item.id);
                     const module = manualModules.get(item.id);
-                    if(item.id==='refit')refitPlan=item.snapshot;
-                    else await module.preview.onclick();
+                    if (dependsOnFleet && runRefresh.purchaseFailed) {
+                        activeResult.status = 'failed';
+                        activeResult.note = 'Fahrzeugkauf nicht bestätigt';
+                        activeResult.errors = 1;
+                        errors++;
+                        activeResult = null;
+                        continue;
+                    }
+                    const readsLive = item.id === 'vehicleDelete' ||
+                        (item.id === 'vehicleStatus' && vehicleDataExpired()) ||
+                        (item.id === 'trailer' && runRefresh.purchases);
+                    if (readsLive) setBusy(true, true);
+                    cancelled = false;
+                    try {
+                        await restoreManualPlan(item);
+                    } finally {
+                        if (readsLive) setBusy(false);
+                    }
                     if (overallStopRequested) {
                         activeResult = null;
                         break;
@@ -8766,6 +8912,14 @@ const KNOWN_VEHICLES = new Map([
             } finally {
                 clearInterval(progressTimer);
                 activeProgress = null;
+                const changes = runRefresh;
+                runRefresh = null;
+                await finishRunRefresh(changes);
+                if (changes.failed) {
+                    errors++;
+                    results.push({ title: 'Abschlussabgleich', done: 0, total: 0,
+                        errors: 1, status: 'failed' });
+                }
                 const actualTotal = results.reduce((sum, item) => sum + item.total, 0);
                 const complete = !overallStopRequested && !aborted && !errors &&
                     results.every(completionModuleOk);
@@ -8796,13 +8950,14 @@ const KNOWN_VEHICLES = new Map([
         // =================================================
 
         async function manualRefresh(mode) {
-            if (busy) {
+            if (busy || orchestrating || previewReads) {
                 return;
             }
 
             const scope = {
-                all: 'Gebäude vollständig und Fahrzeuge',
-                buildings: 'Gebäude vollständig',
+                all: 'Gebäude und Fahrzeuge',
+                buildings: 'Gebäude',
+                rebuild: 'Gebäude vollständig',
                 vehicles: 'Fahrzeuge'
             }[mode] ?? mode;
 
@@ -8820,21 +8975,15 @@ const KNOWN_VEHICLES = new Map([
             try {
                 if (
                     mode === 'all' ||
-                    mode === 'buildings'
+                    mode === 'buildings' || mode === 'rebuild'
                 ) {
-                    // maxAge=0 allein startet in der Skriptbasis nur einen
-                    // inkrementellen Abruf. Ein manueller Abgleich soll auch
-                    // bereits gekaufte, dabei übersehene Erweiterungen neu
-                    // aus dem vollständigen Gebäudebestand lesen.
-                    const state = await getSyncState(db, 'buildings');
-                    await writeSyncState(db, 'buildings', {
-                        ...state,
-                        inProgress: false,
-                        resumeUrl: null,
-                        complete: false,
-                        checkedAt: 0,
-                        fullSyncAt: 0
-                    });
+                    if (mode === 'rebuild') {
+                        const state = await getSyncState(db, 'buildings');
+                        if (state?.inProgress) throw new Error('Laufende Synchronisierung zuerst abschließen.');
+                        await writeSyncState(db, 'buildings', {
+                            ...state, complete: false, checkedAt: 0, fullSyncAt: 0
+                        });
+                    }
                     await loadBuildings(true);
 
                     drawCenters();
@@ -8847,7 +8996,7 @@ const KNOWN_VEHICLES = new Map([
                     mode === 'all' ||
                     mode === 'vehicles'
                 ) {
-                    await loadVehicles(true);
+                    await loadVehicles();
                 }
 
                 setStatus(
@@ -8873,6 +9022,7 @@ const KNOWN_VEHICLES = new Map([
 
         refreshVehicles.onclick = () =>
             manualRefresh('vehicles');
+        rebuildBuildingCache.onclick = () => manualRefresh('rebuild');
 
         for (const [pageId, pageNode] of pages) {
             if (['buildingTools', 'vehicleTools', 'trailers',
@@ -9373,7 +9523,7 @@ const KNOWN_VEHICLES = new Map([
             const cached=await getAllData(db,'vehicles');
             if(!cached.length)throw Error('Fahrzeugcache leer. Bitte Fahrzeug-API einmal manuell aktualisieren.');
             vehicles=cached;rebuildVehicles();
-            // Keine API-Synchronisierung und kein Setzen von vehicleLoaded: andere Module behalten ihre bisherige Aktualisierungslogik.
+            vehicleReadFrom = null;
         }
         refitLoad.onclick=async()=>{
             if(busy||orchestrating)return;
