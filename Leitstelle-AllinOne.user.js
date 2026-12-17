@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.24
+ // @version      0.6.0-beta.25
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.24';
+    const VERSION = '0.6.0-beta.25';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -2916,6 +2916,7 @@ const KNOWN_VEHICLES = new Map([
         }
 
         function drawStations() {
+            if (confirmedActions.has('recruit') && !busy) drawSourceCenters();
             const matches = matchingStations();
 
             stationPageIndex = Math.min(
@@ -2952,6 +2953,7 @@ const KNOWN_VEHICLES = new Map([
                     }
 
                     invalidate();
+                    if (confirmedActions.has('recruit')) drawSourceCenters();
 
                     stationCount.textContent =
                         `${fmt(selectedBuildings.size)} ausgewählt · ` +
@@ -7369,28 +7371,25 @@ const KNOWN_VEHICLES = new Map([
         ]);
         const recruitMode = select([
             ['untrained', 'Ohne Ausbildung'],
-            ['trained', 'Mit Ausbildung (BePo)'],
-            ['mixed', 'Mehrere Zielzahlen (BePo)']
+            ['mixed', 'Mit Ausbildung']
         ]);
-        const recruitEducation = select([
+        const recruitCourses = [
             ['zugfuehrer', 'Zugführer (leBefKw)'],
             ['hundertschaftsfuehrer', 'Hundertschaftsführer (FüKw)'],
             ['wasserwerfer', 'Wasserwerfer'],
             ['sek', 'SEK'],
             ['mek', 'MEK'],
             ['hundefuehrer', 'Hundeführer']
-        ]);
+        ];
         const recruitTarget = input('number', '110');
         const recruitGoals = new Map([
-            ...[...recruitEducation.options].map(option =>
-                [option.value, { label: option.textContent, node: input('number', '0') }]),
+            ...recruitCourses.map(([key, label]) => [key, { label, node: input('number', '0') }]),
             ['untrained', { label: 'Ohne Ausbildung', node: input('number', '0') }]
         ]);
         const recruitGoalControls = Object.fromEntries([...recruitGoals]
             .map(([key, goal]) => ['recruitGoal_' + key, goal.node]));
-        const recruitGoalRows = row(...[recruitGoals.get('untrained'),
-            ...[...recruitEducation.options].map(option => recruitGoals.get(option.value))]
-            .map(goal => field(goal.label, goal.node)));
+        const recruitGoalRows = row(...['untrained', ...recruitCourses.map(([key]) => key)]
+            .map(key => field(recruitGoals.get(key).label, recruitGoals.get(key).node)));
         const recruitGoalNote = el('p', 'aio-muted',
             'Soll je Zielwache. Leer oder 0 lässt die Gruppe unverändert. ' +
             'Vorhandenes Personal zählt je Gruppe. Die Mindestbestände gelten gemeinsam.');
@@ -7399,8 +7398,8 @@ const KNOWN_VEHICLES = new Map([
             if (!bepo) recruitMode.value = 'untrained';
             const mixed = bepo && recruitMode.value === 'mixed';
             recruitMode.disabled = busy || !bepo;
-            recruitEducation.disabled = busy || recruitMode.value !== 'trained';
-            recruitEducation.closest('label').hidden = mixed;
+            recruitMode.closest('label').hidden = !bepo;
+            recruitBepoReserve.closest('label').hidden = !bepo;
             recruitTarget.closest('label').hidden = mixed;
             recruitGoalRows.hidden = recruitGoalNote.hidden = !mixed;
         }
@@ -7411,72 +7410,162 @@ const KNOWN_VEHICLES = new Map([
             ['selected', 'Nur ausgewählte Ziel-Leitstellen'],
             ['custom', 'Eigene Quell-Leitstellen']
         ]);
-        const recruitSourceCenters = el('div', 'aio-source-grid');
-        const sourceSearch = input('search', 'Quell-Leitstellen suchen …');
-        const sourceAll = button('Alle Treffer auswählen');
-        const sourceNone = button('Treffer abwählen');
-        const sourceCount = el('p', 'aio-muted');
-        const sourcePanel = el('section', 'aio-source-panel');
-        sourcePanel.append(panel('Eigene Quell-Leitstellen', 'Mehrfachauswahl unabhängig von den Ziel-Leitstellen.'), sourceSearch, row(sourceAll, sourceNone), sourceCount, recruitSourceCenters);
-        sourcePanel.hidden = true;
-        const sourceSelectionKey = `nilspe.allinone.sourceCenters.${account}`;
-        const storedSourceCenters = await GM.getValue(sourceSelectionKey, []);
-        const sourceCenterIds = new Set(Array.isArray(storedSourceCenters) ? storedSourceCenters.map(Number) : []);
-        function matchingSourceCenters() {
-            const query = sourceSearch.value.trim().toLocaleLowerCase('de');
-            return centers.filter(center => !query ||
-                String(center.caption ?? '').toLocaleLowerCase('de').includes(query) ||
-                String(center.id).includes(query))
-                .sort((a,b) => String(a.caption ?? '').localeCompare(String(b.caption ?? ''), 'de'));
+        const sourceCenterIds = new Set();
+        const excludedCenterIds = new Set();
+        const excludedStationIds = new Set();
+        const sortedSourceIds = ids => [...ids].sort((a, b) => a - b);
+        function restoreSourceIds(ids, values) {
+            ids.clear();
+            const list = Array.isArray(values) ? values : String(values ?? '').split(/[\s,;]+/);
+            for (const id of list.map(Number)) if (Number.isSafeInteger(id) && id > 0) ids.add(id);
         }
-        function updateSourceCount() {
-            sourceCount.textContent = `${centers.filter(c => sourceCenterIds.has(Number(c.id))).length} Leitstellen ausgewählt · ${matchingSourceCenters().length} Treffer`;
+
+        function sourcePicker(title, columns, selected, exclude = false) {
+            const panel = el(exclude ? 'details' : 'section', 'aio-source-panel');
+            const heading = el(exclude ? 'summary' : 'strong');
+            const search = input('search', 'Name oder ID suchen …');
+            search.setAttribute('aria-label', title + ' durchsuchen');
+            const all = button(exclude ? 'Alle Treffer ausschließen' : 'Alle Treffer auswählen');
+            const none = button(exclude ? 'Treffer freigeben' : 'Treffer abwählen');
+            const only = input('checkbox');
+            const filter = el('label', 'aio-inline');
+            filter.append(only, el('span', '', exclude ? 'Nur ausgeschlossene' : 'Nur ausgewählte'));
+            const count = el('span', 'aio-muted');
+            const scroll = el('div', 'aio-list aio-quick-scroll');
+            const table = el('table', 'aio-quick-table aio-center-table');
+            table.setAttribute('aria-label', title);
+            const head = el('thead');
+            const line = el('tr');
+            for (const label of [exclude ? 'Ausschluss' : 'Auswahl', ...columns]) {
+                line.append(el('th', '', label));
+            }
+            head.append(line);
+            const body = el('tbody');
+            table.append(head, body);
+            scroll.append(table);
+            const pager = row();
+            panel.append(heading, row(search, filter), row(all, none, count), scroll, pager);
+            let page = 0;
+            let records = [];
+            function matches() {
+                const query = search.value.trim().toLocaleLowerCase('de');
+                return records.filter(item => (!only.checked || selected.has(item.id)) &&
+                    (!query || item.cells.some(value => String(value).toLocaleLowerCase('de').includes(query))));
+            }
+            function change(items, checked) {
+                if (busy || orchestrating) return;
+                for (const item of items) {
+                    if (checked) selected.add(item.id);
+                    else selected.delete(item.id);
+                }
+                clearRecruitPreview();
+                saveCurrentSettings();
+                drawSourceCenters();
+            }
+            function draw() {
+                const total = records.filter(item => selected.has(item.id)).length;
+                heading.textContent = title + ' (' + fmt(total) + ')';
+                if (panel.hidden || (exclude && !panel.open)) return;
+                const filtered = matches();
+                count.textContent = fmt(filtered.length) + ' Treffer';
+                page = Math.min(page, Math.max(0, Math.ceil(filtered.length / PAGE_SIZE) - 1));
+                const fragment = document.createDocumentFragment();
+                for (const item of filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)) {
+                    const tr = el('tr');
+                    const cell = el('td');
+                    const box = input('checkbox');
+                    box.checked = selected.has(item.id);
+                    box.disabled = busy;
+                    box.setAttribute('aria-label', title + ' · ' + item.cells.join(' · '));
+                    box.onchange = () => change([item], box.checked);
+                    cell.append(box);
+                    tr.append(cell);
+                    for (const value of item.cells) tr.append(el('td', '', String(value)));
+                    tr.onclick = event => {
+                        if (event.target !== box && !box.disabled && !busy && !orchestrating) box.click();
+                    };
+                    tr.classList.toggle('aio-source-selected', box.checked);
+                    fragment.append(tr);
+                }
+                if (!filtered.length) {
+                    const tr = el('tr');
+                    const td = el('td', '', 'Keine Treffer');
+                    td.colSpan = columns.length + 1;
+                    tr.append(td);
+                    fragment.append(tr);
+                }
+                body.replaceChildren(fragment);
+                pager.hidden = filtered.length <= PAGE_SIZE;
+                if (!pager.hidden) paginate(pager, page, filtered.length, index => {
+                    page = index;
+                    scroll.scrollTop = 0;
+                    draw();
+                });
+            }
+            function reset() {
+                page = 0;
+                scroll.scrollTop = 0;
+                draw();
+            }
+            search.oninput = only.onchange = reset;
+            all.onclick = () => change(matches(), true);
+            none.onclick = () => change(matches(), false);
+            if (exclude) panel.ontoggle = draw;
+            // Die Suche verändert den Plan nicht. Auswahländerungen werden in change gespeichert.
+            for (const event of ['input', 'change']) {
+                panel.addEventListener(event, e => e.stopPropagation());
+            }
+            return { panel, update(items) { records = items; draw(); },
+                reset() { search.value = ''; only.checked = false; page = 0; scroll.scrollTop = 0; } };
         }
-        function persistSourceCenters() {
-            GM.setValue(sourceSelectionKey, [...sourceCenterIds]).catch(error => log(String(error)));
-            clearRecruitPreview();
-            updateSourceCount();
-            saveCurrentSettings();
+        const includeCenters = sourcePicker('Quell-Leitstellen auswählen',
+            ['Leitstelle', 'ID', 'Quellwachen'], sourceCenterIds);
+        const excludeCenters = sourcePicker('Leitstellen ausschließen',
+            ['Leitstelle', 'ID', 'Quellwachen'], excludedCenterIds, true);
+        const excludeStations = sourcePicker('Einzelne Quellwachen ausschließen',
+            ['Wache', 'ID', 'Typ', 'Leitstelle', 'Personal'], excludedStationIds, true);
+        const sourceHint = el('p', 'aio-muted');
+        function sourceCandidates(type, targets) {
+            return buildings.filter(item => (Number(item.building_type) === 6 ||
+                (type === 11 && Number(item.building_type) === 11)) &&
+                !targets.has(Number(item.id)));
+        }
+        function inSourceScope(item, scope, custom) {
+            return scope === 'all' || (scope === 'selected' ? selectedCenters : custom).has(centerId(item));
         }
         function drawSourceCenters() {
-            recruitSourceCenters.replaceChildren();
-            const fragment = document.createDocumentFragment();
-            for (const center of matchingSourceCenters()) {
-                const box = input('checkbox');
-                const id = Number(center.id);
-                box.checked = sourceCenterIds.has(id);
-                box.disabled = busy;
-                box.onchange = () => {
-                    if (box.checked) sourceCenterIds.add(id); else sourceCenterIds.delete(id);
-                    persistSourceCenters();
-                };
-                const label = el('label', 'aio-source-item');
-                const name = el('span', '', center.caption ?? String(id));
-                name.title = `${center.caption ?? ''} (${id})`;
-                label.append(box, name);
-                fragment.append(label);
+            const scope = recruitSourceScope.value;
+            includeCenters.panel.hidden = scope !== 'custom';
+            const candidates = sourceCandidates(Number(recruitType.value), selectedBuildings);
+            const counts = new Map();
+            for (const item of candidates) counts.set(centerId(item), (counts.get(centerId(item)) ?? 0) + 1);
+            const rows = centers.map(center => ({
+                id: Number(center.id),
+                cells: [center.caption ?? 'Leitstelle', center.id, counts.get(Number(center.id)) ?? 0]
+            }));
+            includeCenters.update(rows);
+            excludeCenters.update(rows);
+            const stations = [];
+            let available = 0;
+            for (const item of candidates) {
+                const id = Number(item.id);
+                const center = centerId(item);
+                const included = inSourceScope(item, scope, sourceCenterIds) && !excludedCenterIds.has(center);
+                if (included && !excludedStationIds.has(id)) available++;
+                if (!included && !excludedStationIds.has(id)) continue;
+                stations.push({ id, cells: [item.caption ?? 'Wache', id,
+                    Number(item.building_type) === 11 ? 'BePo' : 'Polizei',
+                    buildingById.get(center)?.caption ?? 'Ohne Leitstelle', item.personal_count ?? '–'] });
             }
-            recruitSourceCenters.append(fragment);
-            sourcePanel.hidden = recruitSourceScope.value !== 'custom';
-            updateSourceCount();
+            excludeStations.update(stations);
+            sourceHint.textContent = ({
+                all: 'Alle passenden Wachen, auch ohne Leitstelle.',
+                selected: 'Nur Wachen der im Tab „Leitstellen“ gewählten Leitstellen.',
+                custom: 'Nur Wachen der unten ausgewählten Leitstellen.'
+            })[scope] + ' Zielwachen und Ausschlüsse haben Vorrang. ' +
+                fmt(available) + ' mögliche Quellwachen vor Reserveprüfung.';
         }
-        sourceSearch.oninput = drawSourceCenters;
-        sourceAll.onclick = () => {
-            if (busy || orchestrating) return;
-            for (const center of matchingSourceCenters()) sourceCenterIds.add(Number(center.id));
-            persistSourceCenters();
-            drawSourceCenters();
-        };
-        sourceNone.onclick = () => {
-            if (busy || orchestrating) return;
-            for (const center of matchingSourceCenters()) sourceCenterIds.delete(Number(center.id));
-            persistSourceCenters();
-            drawSourceCenters();
-        };
         recruitSourceScope.addEventListener('change', drawSourceCenters);
-        const recruitExcludeSources = input(
-            'text', 'Quellwachen-IDs, mit Komma getrennt'
-        );
         const recruitEnabled = input('checkbox');
         recruitEnabled.checked = false;
         const recruitStatus = el('p', '',
@@ -7509,28 +7598,24 @@ const KNOWN_VEHICLES = new Map([
         recruitTarget.value = '36';
         recruitPoliceReserve.value = '36';
         recruitBepoReserve.value = '244';
-        recruitEducation.disabled = true;
+
         recruitersPage.append(
             panel('Personal auf Polizei- oder BePo-Wachen verschieben',
-                'Ausgewählte Wachen werden bis zur Zielzahl aufgefüllt. ' +
-                'Quellen sind Polizei- und BePo-Wachen; deren Reserve ' +
-                'wird vor jeder Übernahme live geprüft. ' +
-                'Nur Wachen unterhalb der Zielzahl werden eingeplant.'
+                'Die Zielzahl gilt je Wache. Bereits ausgewählte Zielwachen geben kein Personal ab.'
             ),
             row(
                 field('Zielwachen', recruitType),
                 field('Personalart', recruitMode),
-                field('Ausbildung', recruitEducation),
+
                 field('Zielzahl', recruitTarget)
             ),
             recruitGoalNote, recruitGoalRows,
             row(
                 field('Mindestpersonal Polizei', recruitPoliceReserve),
                 field('Mindestpersonal BePo', recruitBepoReserve),
-                field('Quell-Leitstellen', recruitSourceScope),
-                field('Quellwachen ausschließen', recruitExcludeSources)
+                field('Quell-Leitstellen', recruitSourceScope)
             ),
-            sourcePanel,
+            sourceHint, includeCenters.panel, excludeCenters.panel, excludeStations.panel,
             row(recruitPreview, recruitRun, recruitAdd),
             recruitStatus,
             recruitList
@@ -7566,9 +7651,9 @@ const KNOWN_VEHICLES = new Map([
         function recruitConfig() {
             const type = Number(recruitType.value);
             const mode = recruitMode.value;
-            const target = Number(recruitTarget.value);
+            const target = mode === 'mixed' ? 0 : Number(recruitTarget.value);
             const policeReserve = Number(recruitPoliceReserve.value);
-            const bepoReserve = Number(recruitBepoReserve.value);
+            const bepoReserve = type === 11 ? Number(recruitBepoReserve.value) : 0;
 
             const goals = [];
             if (mode === 'mixed') {
@@ -7597,15 +7682,10 @@ const KNOWN_VEHICLES = new Map([
             if (recruitSourceScope.value === 'custom' && !centers.some(c => sourceCenterIds.has(Number(c.id)))) throw new Error('Mindestens eine gültige Quell-Leitstelle auswählen.');
             return {
                 type, mode, target, goals, policeReserve, bepoReserve,
-                sourceCenters: [...sourceCenterIds].sort((a,b) => a-b),
-                education: recruitEducation.value,
+                sourceCenters: sortedSourceIds(sourceCenterIds),
+                excludedCenters: sortedSourceIds(excludedCenterIds),
                 sourceScope: recruitSourceScope.value,
-                excludedSources: recruitExcludeSources.value
-                    .split(/[\s,;]+/)
-                    .filter(Boolean)
-                    .map(Number)
-                    .filter(Number.isSafeInteger)
-                    .sort((a, b) => a - b)
+                excludedSources: sortedSourceIds(excludedStationIds)
             };
         }
 
@@ -7725,18 +7805,13 @@ const KNOWN_VEHICLES = new Map([
             return { confirmed, missing, uncertain: chosen.length - confirmed };
         }
 
-        function recruitEligible(doc, id, config) {
+        function recruitEligible(doc, id) {
             const table = recruitTable(doc, id);
 
             if (!table) {
                 throw new Error(`Wache ${id}: Personalliste fehlt.`);
             }
 
-            const aliases = config.mode === 'trained'
-                ? (recruitEducationAliases.get(config.education) ?? [])
-                    .map(normalizeEducation)
-                : [''];
-            const accepted = new Set(aliases);
             const ids = [];
 
             for (const row of table.querySelectorAll('tbody tr')) {
@@ -7746,7 +7821,7 @@ const KNOWN_VEHICLES = new Map([
                 const currentCourse = normalizeEducation(cells[3]?.textContent);
 
                 if (inputNode?.value && cells[2] && cells[3] &&
-                    !currentCourse && accepted.has(education)) {
+                    !currentCourse && !education) {
                     ids.push(inputNode.value);
                 }
             }
@@ -7865,35 +7940,17 @@ const KNOWN_VEHICLES = new Map([
             // Auch bereits fertige Zielwachen bleiben als Quellen gesperrt.
             const targetIds = new Set(recruitment.selectedTargetIds);
             const excludedSources = new Set(config.excludedSources);
-            const sources = buildings
-                .filter(item => [6, 11].includes(
-                    Number(item.building_type)))
-                .filter(item => config.type === 11 ||
-                    Number(item.building_type) === 6)
-                .filter(item => !targetIds.has(Number(item.id)))
-                .filter(item => !excludedSources.has(Number(item.id)))
-                .filter(item => config.sourceScope !== 'selected' ||
-                    selectedCenters.has(centerId(item)))
-                .filter(item => config.sourceScope !== 'custom' || config.sourceCenters.includes(centerId(item)))
-                .map(item => ({
-                    id: Number(item.id),
-                    type: Number(item.building_type),
-                    caption: item.caption,
-                    reserve: config.mode === 'trained'
-                        ? 1
-                        : Number(item.building_type) === 11
-                            ? config.bepoReserve
-                            : config.policeReserve,
-                    available: Math.max(
-                        Number(item.personal_count ?? 0) -
-                            (config.mode === 'trained'
-                                ? 1
-                                : Number(item.building_type) === 11
-                                    ? config.bepoReserve
-                                    : config.policeReserve),
-                        0
-                    )
-                }))
+            const blockedCenters = new Set(config.excludedCenters);
+            const custom = new Set(config.sourceCenters);
+            const sources = sourceCandidates(config.type, targetIds)
+                .filter(item => inSourceScope(item, config.sourceScope, custom) &&
+                    !blockedCenters.has(centerId(item)) && !excludedSources.has(Number(item.id)))
+                .map(item => {
+                    const reserve = Number(item.building_type) === 11
+                        ? config.bepoReserve : config.policeReserve;
+                    return { id: Number(item.id), reserve,
+                        available: Math.max(Number(item.personal_count ?? 0) - reserve, 0) };
+                })
                 .filter(item => item.available > 0)
                 .sort((a, b) => b.available - a.available || a.id - b.id);
             const pools = new Map();
@@ -7926,11 +7983,9 @@ const KNOWN_VEHICLES = new Map([
                         } else {
                             const targetDoc = await recruitPersonnelDoc(target.id);
                             const targetPersonnel = recruitEligible(
-                                targetDoc, target.id, config
+                                targetDoc, target.id
                             );
-                            const current = config.mode === 'trained'
-                                ? targetPersonnel.ids.length
-                                : targetPersonnel.total;
+                            const current = targetPersonnel.total;
                             const needed = Math.max(config.target - current, 0);
                             const chosen = [];
                             const reservations = [];
@@ -7948,7 +8003,7 @@ const KNOWN_VEHICLES = new Map([
                                     if (!pools.has(source.id)) {
                                         const doc = await recruitPersonnelDoc(source.id);
                                         const personnel = recruitEligible(
-                                            doc, source.id, config
+                                            doc, source.id
                                         );
                                         source.available = Math.max(
                                             Math.min(source.available,
@@ -8482,9 +8537,9 @@ const KNOWN_VEHICLES = new Map([
                 toolsDeleteEvery, vehicleDeleteType, vehicleKeep,
                 vehicleEveryStation, vehicleStatusType, vehicleStatusTarget,
                 vehicleStatusKeep, trailerType, towType, recruitType,
-                recruitMode, recruitEducation, recruitTarget, ...Object.values(recruitGoalControls),
+                recruitMode, recruitTarget, ...Object.values(recruitGoalControls),
                 recruitPoliceReserve, recruitBepoReserve,
-                recruitSourceScope, recruitExcludeSources, shareCenter,
+                recruitSourceScope, shareCenter,
                 shareMode, shareHospitals, shareCells,
                 shareHospitalPercent, shareCellPercent
             ];
@@ -8495,7 +8550,9 @@ const KNOWN_VEHICLES = new Map([
                 template: queuedCorePhases.size ? readTemplate() : null,
                 controls: controls.map(node => node.type === 'checkbox'
                     ? node.checked : node.value),
-                sourceCenters: [...sourceCenterIds].sort((a,b) => a-b),
+                sourceCenters: sortedSourceIds(sourceCenterIds),
+                excludedCenters: sortedSourceIds(excludedCenterIds),
+                excludedSources: sortedSourceIds(excludedStationIds),
                 refit: queuedManualModules.has('refit') ? refitSignature() : null,
                 quick: queuedManualModules.has('quickSettings')
                     ? quickChanges() : null
@@ -9710,6 +9767,7 @@ const KNOWN_VEHICLES = new Map([
             moduleArea.replaceChildren(...visible.map(section => section.details));
             if ([...confirmedActions].some(id => manualBuildingIds.has(id))) moduleArea.append(toolsFeedback);
             settingsFooter.hidden = !buildingType.value;
+            if (confirmedActions.has('recruit')) drawSourceCenters();
             if(confirmedActions.has('refit'))refitRefreshTypes();
             if (vehiclePhaseIds.some(id=>confirmedActions.has(id))) {
                 populateVehicleCatalog();
@@ -9773,16 +9831,16 @@ const KNOWN_VEHICLES = new Map([
             toolsName, toolsMoveName, toolsTargetCenter, toolsStart, toolsDigits,
             toolsDeleteStart, toolsDeleteEvery, vehicleDeleteType, vehicleKeep,
             vehicleEveryStation, vehicleStatusType, vehicleStatusTarget, vehicleStatusKeep,
-            trailerType, towType, recruitMode, recruitEducation, recruitTarget, ...recruitGoalControls,
-            recruitPoliceReserve, recruitBepoReserve, recruitSourceScope, recruitExcludeSources
+            trailerType, towType, recruitMode, recruitTarget, ...recruitGoalControls,
+            recruitPoliceReserve, recruitBepoReserve, recruitSourceScope
         };
         const perTypeDefaults = {
             refitType:'', refitTarget:'1',
             toolsName:'', toolsMoveName:'', toolsTargetCenter:'', toolsStart:'1', toolsDigits:'3',
             toolsDeleteStart:'1', toolsDeleteEvery:'1', vehicleDeleteType:'', vehicleKeep:'0',
             vehicleEveryStation:'1', vehicleStatusType:'', vehicleStatusTarget:'6', vehicleStatusKeep:'0',
-            trailerType:'', towType:'', recruitMode:'untrained', recruitEducation:'zugfuehrer',
-            recruitPoliceReserve:'36', recruitBepoReserve:'244', recruitSourceScope:'all', recruitExcludeSources:''
+            trailerType:'', towType:'', recruitMode:'untrained',
+            recruitPoliceReserve:'36', recruitBepoReserve:'244', recruitSourceScope:'all'
         };
         function writeCentralSettings() {
             const snapshot = JSON.parse(JSON.stringify(centralSettings));
@@ -9815,7 +9873,9 @@ const KNOWN_VEHICLES = new Map([
                 level:rawNumber(targetLevel),enabled:stateFrom(buildingState),vehicles,extensions,
                 modules:[...actionBoxes].filter(([,box])=>box.checked).map(([id])=>id),
                 tools:Object.fromEntries(Object.entries(perTypeControls).map(([name,node])=>[name,node.value])),
-                sourceCenters:[...sourceCenterIds]};
+                sourceCenters: sortedSourceIds(sourceCenterIds),
+                excludedCenters: sortedSourceIds(excludedCenterIds),
+                excludedSources: sortedSourceIds(excludedStationIds) };
             autoSaveStatus.textContent = 'Änderungen werden automatisch gespeichert.';
             writeCentralSettings();
         }
@@ -9830,10 +9890,18 @@ const KNOWN_VEHICLES = new Map([
                 if (node.tagName !== 'SELECT' || [...node.options].some(x=>x.value===value)) node.value = value;
                 else if (node.options.length) node.selectedIndex = 0;
             }
-            if (key==='6') recruitMode.value='untrained';
+            if (key === '11' && cfg?.tools?.recruitMode === 'trained') {
+                const previous = recruitGoals.get(cfg.tools.recruitEducation ?? 'zugfuehrer');
+                for (const goal of recruitGoals.values()) goal.node.value = '';
+                if (previous) previous.node.value = cfg.tools.recruitTarget ?? '';
+                recruitMode.value = 'mixed';
+                recruitTarget.value = '110';
+            }
             syncRecruitFields();
-            sourceCenterIds.clear();
-            for (const id of cfg?.sourceCenters ?? []) sourceCenterIds.add(Number(id));
+            restoreSourceIds(sourceCenterIds, cfg?.sourceCenters);
+            restoreSourceIds(excludedCenterIds, cfg?.excludedCenters);
+            restoreSourceIds(excludedStationIds, cfg?.excludedSources ?? cfg?.tools?.recruitExcludeSources);
+            for (const picker of [includeCenters, excludeCenters, excludeStations]) picker.reset();
             drawSourceCenters();
             for (const [id,box] of actionBoxes) {
                 box.checked = (cfg?.modules ?? []).includes(id) &&
@@ -9880,7 +9948,7 @@ const KNOWN_VEHICLES = new Map([
             invalidate();
         });
         buildingsPage.addEventListener('input', event => {
-            if (moduleArea.contains(event.target) && event.target!==sourceSearch && event.target!==vehicleSearch) saveCurrentSettings();
+            if (moduleArea.contains(event.target) && event.target!==vehicleSearch) saveCurrentSettings();
             if (event.target !== stationSearch) invalidate();
             if (moduleArea.contains(event.target)) {
                 clearToolPreview();
@@ -10097,12 +10165,12 @@ const KNOWN_VEHICLES = new Map([
                 towType,
                 recruitType,
                 recruitMode,
-                recruitEducation,
+
                 recruitTarget,
                 recruitPoliceReserve,
                 recruitBepoReserve,
                 recruitSourceScope,
-                recruitExcludeSources,
+
                 shareCenter,
                 shareMode,
                 shareHospitals,
@@ -10248,34 +10316,25 @@ const KNOWN_VEHICLES = new Map([
                 font-size: 12px;
             }
             #nilspe-all-in-one .aio-config-body { padding-top: 12px; }
-            #nilspe-all-in-one .aio-source-grid {
-                display: grid;
-                grid-template-columns: repeat(auto-fit,minmax(210px,1fr));
-                gap: 4px 12px;
-                max-height: 260px;
-                overflow-y: auto;
-                padding: 8px;
-                border: 1px solid #8885;
-                border-radius: 5px;
+            #nilspe-all-in-one .aio-source-panel {
+                border: 1px solid #8885; border-radius: 5px; padding: 8px 10px;
             }
-            #nilspe-all-in-one .aio-source-item {
-                display: flex;
-                align-items: center;
-                gap: 8px;
-                min-width: 0;
-                padding: 3px 4px;
-                font-weight: normal;
-                margin: 0;
+            #nilspe-all-in-one .aio-source-panel summary { cursor: pointer; font-weight: 600; }
+            #nilspe-all-in-one .aio-source-panel .aio-row { align-items: center; margin: 6px 0; }
+            #nilspe-all-in-one .aio-source-panel input[type="search"] {
+                flex: 1 1 250px; width: auto; min-width: 0;
             }
-            #nilspe-all-in-one .aio-source-item span {
-                overflow: hidden;
-                text-overflow: ellipsis;
-                white-space: nowrap;
+            #nilspe-all-in-one .aio-source-panel label { margin: 0; }
+            #nilspe-all-in-one .aio-source-panel input[type="checkbox"] {
+                width: 16px !important; height: 16px !important; margin: 0; flex: none;
             }
-            #nilspe-all-in-one .aio-source-panel > input {
-                width: 100%;
-                margin-bottom: 8px;
-            }
+            #nilspe-all-in-one .aio-source-panel .aio-list { max-height: min(45vh, 390px); }
+            #nilspe-all-in-one .aio-source-panel tbody tr { cursor: pointer; }
+            #nilspe-all-in-one .aio-source-panel tbody td { white-space: normal; overflow-wrap: anywhere; }
+            #nilspe-all-in-one .aio-source-panel tbody td:nth-child(2) { min-width: 180px; }
+            #nilspe-all-in-one .aio-source-panel tbody tr:hover { background: #8883; }
+            #nilspe-all-in-one .aio-source-panel .aio-source-selected { background: #428bca35; }
+            #nilspe-all-in-one details.aio-source-panel .aio-source-selected { background: #d9534f35; }
             #nilspe-all-in-one [hidden] { display: none !important; }
             #nilspe-all-in-one .aio-header {
                 display: flex;
@@ -10611,7 +10670,7 @@ const KNOWN_VEHICLES = new Map([
             }
             #nilspe-all-in-one .aio-module-log:empty { display: none; }
             #nilspe-all-in-one .aio-config-body .aio-source-panel { margin: 6px 0; }
-            #nilspe-all-in-one .aio-config-body .aio-source-grid { max-height: 220px; }
+
             #nilspe-all-in-one .aio-sharing-options {
                 width: 100%; max-width: 520px; margin: 10px 0 12px;
             }
@@ -10652,7 +10711,7 @@ const KNOWN_VEHICLES = new Map([
             #nilspe-all-in-one .aio-stats-sort {background:transparent!important;color:inherit!important;border:0!important;box-shadow:none!important;text-align:left;padding:0!important;font-size:12px;white-space:normal;}
             #nilspe-all-in-one .aio-stats-number {text-align:right;font-variant-numeric:tabular-nums;}
             #nilspe-all-in-one .aio-stats-center-box {margin:8px 0;}
-            #nilspe-all-in-one .aio-stats-center-box .aio-source-grid {max-height:200px;}
+
             #nilspe-all-in-one .aio-stats-table {min-width:600px;}
             #nilspe-all-in-one .aio-refit-editor {display:grid;gap:12px;margin:8px 0;}
             #nilspe-all-in-one .aio-refit-editor:empty {display:none;}
