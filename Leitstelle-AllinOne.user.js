@@ -2,8 +2,8 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.24
- // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
+ // @version      1.0.0
+ // @description  Wachen ausbauen, Fahrzeuge kaufen und Personal über mehrere Leitstellen hinweg verwalten.
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
  // @match        https://leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.24';
+    const VERSION = '1.0.0';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -787,7 +787,7 @@ const KNOWN_VEHICLES = new Map([
         );
     }
 
-    async function toggleBuilding(id) {
+    async function toggleBuilding(id, beforeToggle) {
         const doc = await fetchPage(
             `/buildings/${id}`
         );
@@ -804,6 +804,7 @@ const KNOWN_VEHICLES = new Map([
             );
         }
 
+        beforeToggle();
         const response = await fetch(link.href, {
             credentials: 'same-origin',
             headers: {
@@ -1169,11 +1170,15 @@ const KNOWN_VEHICLES = new Map([
         let centers = [];
         let vehicleTypes = [];
 
-        let vehicleLoaded = false;
+        // Nur innerhalb derselben Gesamtvorschau gemeinsam nutzen.
+        let previewReads = null;
+        let runRefresh = null;
+        let vehicleReadFrom = null;
         let prepared = null;
         const coreModuleControls = new Map();
         let preparedScope = null;
         let totalPlan = null;
+        let scheduleRunning = false;
         let overallStopRequested = false;
         let orchestrating = false;
         let lastCoreResult = null;
@@ -1322,7 +1327,8 @@ const KNOWN_VEHICLES = new Map([
                     count.style.whiteSpace = 'nowrap';
                     line.append(name, count);
                     const ok = completionModuleOk(item);
-                    const detail = el('div', '', `${ok ? '✓' : '✗'} ${completionModuleStatus(item)}`);
+                    const detail = el('div', '', `${ok ? '✓' : '✗'} ${completionModuleStatus(item)}` +
+                        (item.note ? ' · ' + item.note : ''));
                     Object.assign(detail.style, {
                         marginTop: '3px', fontSize: '13px',
                         color: ok ? '#b9f5c9' : '#ffd3d3'
@@ -1350,6 +1356,8 @@ const KNOWN_VEHICLES = new Map([
 
         function moduleError(module, step, error, display) {
             const detail = error?.message ?? String(error);
+            if (scheduleRunning && !(module === 'Leitstellen-Einstellungen' && step.startsWith('Speichern · ')))
+                planIssue(module === 'Abschlussabgleich' ? '' : currentModule, null, module + ' · ' + step, detail);
             const message = `${module} · ${step}: ${detail}`;
             log(`FEHLER ${message}`);
             if (display) display.textContent = `Fehler ${message}`;
@@ -1383,7 +1391,7 @@ const KNOWN_VEHICLES = new Map([
             el(
                 'p',
                 'aio-muted',
-                'Leitstellenübergreifende Verwaltung'
+                'Wachen, Fahrzeuge und Personal verwalten'
             )
         );
 
@@ -1407,17 +1415,19 @@ const KNOWN_VEHICLES = new Map([
         );
 
         const refreshAll = button(
-            'Gebäude komplett + Fahrzeuge aktualisieren',
+            'Gebäude + Fahrzeuge aktualisieren',
             'primary'
         );
 
         const refreshBuildings = button(
-            'Gebäude-API vollständig aktualisieren'
+            'Gebäude-API aktualisieren'
         );
 
         const refreshVehicles = button(
             'Fahrzeug-API aktualisieren'
         );
+        const rebuildBuildingCache = button('Gebäude komplett neu laden');
+        rebuildBuildingCache.title = 'Lädt alle Gebäudedaten neu. Nutze das, wenn nach der Aktualisierung noch Wachen oder Erweiterungen fehlen.';
 
         const previewButton = button(
             'Vorschau erstellen',
@@ -1445,7 +1455,7 @@ const KNOWN_VEHICLES = new Map([
         apiActions.append(
             refreshAll,
             refreshBuildings,
-            refreshVehicles
+            refreshVehicles, rebuildBuildingCache
         );
 
         footer.append(
@@ -1597,6 +1607,7 @@ const KNOWN_VEHICLES = new Map([
         function showPhaseCards(ids) {
             const active = new Set(ids);
             let number = 0;
+            if (scheduleRunning) { phaseProgress.hidden = true; return; }
             phaseProgress.hidden = active.size === 0;
 
             for (const config of PHASES) {
@@ -1670,12 +1681,19 @@ const KNOWN_VEHICLES = new Map([
             } else {
                 item.eta.textContent = '';
             }
+            if (scheduleRunning && item.status !== 'pending') {
+                paintBoard({ id, status: item.status, total: item.total, done: Math.max(0, item.done - item.errors),
+                    errors: item.errors, note: id === 'recruit' && item.transfers ?
+                        item.transfers.confirmed + '/' + item.transfers.expected + ' Übernahmen bestätigt' : '' });
+            }
         }
 
         function resetPhases() {
             for (const config of PHASES) {
                 const item = progressCards[config.id];
 
+                item.transfers = null;
+                item.unconfirmed = 0;
                 item.done = 0;
                 item.total = 0;
                 item.errors = 0;
@@ -1711,6 +1729,7 @@ const KNOWN_VEHICLES = new Map([
         }
 
         function beginPhase(id, total) {
+            planStep(id, null, 'Start');
             const item = progressCards[id];
 
             item.done = 0;
@@ -1768,9 +1787,8 @@ const KNOWN_VEHICLES = new Map([
                 item.status = 'done';
             }
 
-            if (!stopped) {
-                item.done = item.total;
-            }
+            // Auch bei unerwartetem vorzeitigem Ende nur gemeldete Aufgaben zählen.
+            if (!stopped && item.done < item.total) item.status = 'warning';
 
             if (item.status === 'done') {
                 item.current.textContent =
@@ -2008,6 +2026,13 @@ const KNOWN_VEHICLES = new Map([
         function invalidate() {
             prepared = null;
             preparedScope = null;
+            if (totalPlan && !orchestrating && !schedule.hidden) {
+                schedule.hidden = true;
+                boards.clear();
+                totalProgressBar.hidden = true;
+                totalProgressText.textContent = '';
+                planText.textContent = 'Auswahl oder Einstellungen geändert. Bitte Gesamtvorschau neu erstellen.';
+            }
             totalPlan = null;
             clearRefit();
             startButton.disabled = true;
@@ -2028,14 +2053,14 @@ const KNOWN_VEHICLES = new Map([
             for (const node of [
                 refreshAll,
                 refreshBuildings,
-                refreshVehicles,
+                refreshVehicles, rebuildBuildingCache,
                 previewButton
             ]) {
                 node.disabled = value;
             }
 
             startButton.disabled =
-                value || !prepared || preparedScope !== 'total';
+                value || orchestrating || !totalPlan?.taskTotal;
 
             stopButton.disabled =
                 !isRun || cancelled;
@@ -2070,10 +2095,14 @@ const KNOWN_VEHICLES = new Map([
                 !toolsSnapshot?.startsWith('{"kind":"delete"');
             vehicleDeleteRun.disabled = value || !vehicleDeleteSnapshot;
             vehicleStatusRun.disabled = value || !vehicleStatusSnapshot;
-            trailerRun.disabled = value || !trailerSnapshot;
+            trailerRun.disabled = value || !trailerSnapshot ||
+                !trailerTaskCount(JSON.parse(trailerSnapshot));
             refitRun.disabled = value || !refitPlan?.tasks.length;
             shareRun.disabled = value || !shareSnapshot;
-            towType.disabled = value || towType.options.length < 2;
+
+            recruitType.disabled = true;
+            statsRefresh.disabled = value || statsLoading;
+            statsExport.disabled = value || statsLoading || !statsSnapshot;
             syncRecruitFields();
             quickUpdateButtons();
         }
@@ -2107,14 +2136,14 @@ const KNOWN_VEHICLES = new Map([
             card.badge.textContent =
                 changed
                     ? 'Synchronisiert'
-                    : 'Cache geladen';
+                    : 'Gespeicherte Daten geladen';
 
             card.badge.className =
                 'aio-api-badge success';
 
             card.detail.textContent =
                 changed
-                    ? 'API-v2-Abgleich abgeschlossen.'
+                    ? 'Daten aktualisiert.'
                     : 'Gespeicherte Daten übernommen.';
 
             card.bar.classList.remove('running');
@@ -2202,6 +2231,55 @@ const KNOWN_VEHICLES = new Map([
             }
         }
 
+        function previewVehicles() {
+            if (!previewReads) return loadVehicles();
+            return previewReads.vehicles ??= loadVehicles();
+        }
+
+        // Im Gesamtlauf erst nach dem letzten Modul synchronisieren.
+        async function afterBuildingChanges() {
+            if (runRefresh) {
+                runRefresh.buildings = true;
+                return;
+            }
+            await loadBuildings(true);
+            refreshStationViews();
+        }
+
+        function refreshStationViews() {
+            for (const id of selectedBuildings) {
+                const building = buildingById.get(Number(id));
+                if (!building || !selectedCenters.has(centerId(building)) ||
+                    Number(building.building_type) !== Number(buildingType.value)) {
+                    selectedBuildings.delete(id);
+                }
+            }
+            drawCenters();
+            drawStations();
+            drawSummary();
+        }
+
+        async function finishRunRefresh(changes) {
+            if (!changes.buildings && !changes.vehicles) return;
+            setBusy(true);
+            try {
+                for (const store of ['buildings', 'vehicles']) {
+                    if (!changes[store]) continue;
+                    try {
+                        if (store === 'buildings') {
+                            await loadBuildings(true);
+                            refreshStationViews();
+                        } else await loadVehicles();
+                    } catch (error) {
+                        moduleError('Abschlussabgleich', store, error, planText);
+                        changes.failed = true;
+                    }
+                }
+            } finally {
+                setBusy(false);
+            }
+        }
+
         async function loadBuildings(force = false) {
             syncBegin('buildings');
 
@@ -2238,18 +2316,13 @@ const KNOWN_VEHICLES = new Map([
             }
         }
 
-        async function loadVehicles(force = false) {
-            if (vehicleLoaded && !force) {
-                return vehicles.length;
-            }
-
+        async function loadVehicles() {
+            const started = Date.now();
             syncBegin('vehicles');
 
             try {
-                const changed = await updateVehiclesV2(
-                    db,
-                    force ? 0 : 300
-                );
+                // maxAge 0 prüft sofort. Die Skriptbasis verwendet bei gültigem Cache "from".
+                const changed = await updateVehiclesV2(db, 0);
 
                 vehicles = await getAllData(
                     db,
@@ -2257,7 +2330,8 @@ const KNOWN_VEHICLES = new Map([
                 );
 
                 rebuildVehicles();
-                vehicleLoaded = true;
+                const state = await getSyncState(db, 'vehicles');
+                vehicleReadFrom = state?.changedSince ?? new Date(started - 1000).toISOString();
 
                 syncDone(
                     'vehicles',
@@ -2270,6 +2344,45 @@ const KNOWN_VEHICLES = new Map([
                 syncFail('vehicles', error);
                 throw error;
             }
+        }
+
+        // Kein Vollabruf und kein getAllData über den gesamten Fuhrpark im laufenden Plan.
+        // Der globale Sync-Cursor gehört der Skriptbasis und bleibt unangetastet.
+        async function readVehicleChanges() {
+            if (!vehicleReadFrom || !Number.isFinite(Date.parse(vehicleReadFrom))) throw new Error('Fahrzeugvorschau fehlt. Bitte neu planen.');
+            const since = vehicleReadFrom;
+            const update = async () => {
+                const started = Date.now();
+                const pages = await fetchAllPages('/api/v2/vehicles', { from: since, limit: 1000 });
+                if (!pages) throw new Error('Fahrzeugänderungen konnten nicht abgerufen werden.');
+                const changes = new Map();
+                for (const page of pages) {
+                    if (!page || typeof page !== 'object') throw new Error('Ungültige Fahrzeugdaten.');
+                    for (const [key, record] of Object.entries(page)) {
+                        const id = Number(record?.id ?? (Array.isArray(page) ? NaN : key));
+                        if (!Number.isSafeInteger(id) || id <= 0 || record?.building_id == null ||
+                            record.vehicle_type == null) throw new Error('Unvollständige Fahrzeugdaten.');
+                        changes.set(id, { ...record, id });
+                    }
+                }
+                if (changes.size) {
+                    await putRecords(db, 'vehicles', [...changes.values()]);
+                    const pending = new Map(changes);
+                    for (let i = 0; i < vehicles.length && pending.size; i++) {
+                        const id = Number(vehicles[i].id);
+                        if (!pending.has(id)) continue;
+                        vehicles[i] = pending.get(id);
+                        pending.delete(id);
+                    }
+                    for (const vehicle of pending.values()) vehicles.push(vehicle);
+                    rebuildVehicles();
+                }
+                vehicleReadFrom = new Date(started - 1000).toISOString();
+                apiCards.vehicles.count.textContent = fmt(vehicles.length);
+                log('Fahrzeug-API: ' + fmt(changes.size) + ' Änderungen übernommen.');
+            };
+            if (navigator.locks?.request) return navigator.locks.request('nilspe-sync:vehicles', update);
+            return update();
         }
 
         function vehiclesAt(id) {
@@ -2478,10 +2591,10 @@ const KNOWN_VEHICLES = new Map([
         const quickSaveAll = button('Änderungen speichern', 'success');
         const quickActiveOn = button('Alle deaktivieren');
         const quickActiveOff = button('Alle aktivieren');
-        const quickOwnOn = button('Eigener Bereich: alle an');
-        const quickOwnOff = button('Eigener Bereich: alle aus');
+        const quickOwnOn = button('Eigener Einsatzbereich: alle an');
+        const quickOwnOff = button('Eigener Einsatzbereich: alle aus');
         const quickStatus = el('p', 'aio-muted',
-            'Einstellungen laden, dann Häkchen ändern und speichern.');
+            'Klicke zuerst auf „Alle Einstellungen laden“.');
         const quickTableBody = el('tbody');
         const quickTable = el('table', 'aio-quick-table');
         const quickScroll = el('div', 'aio-list aio-quick-scroll');
@@ -2506,7 +2619,7 @@ const KNOWN_VEHICLES = new Map([
         quickProgress.append(quickFill);
         quickPage.append(
             panel('Leitstellen-Einstellungen',
-                'Alle Leitstellen unabhängig von der Auswahl bearbeiten. ' +
+                'Hier kannst du alle Leitstellen bearbeiten, auch die nicht ausgewählten. ' +
                 'Nur geänderte Werte werden gespeichert.'),
             quickSearch,
             row(quickLoadAll, quickPreview, quickSaveAll),
@@ -2751,6 +2864,7 @@ const KNOWN_VEHICLES = new Map([
                 await Promise.all(Array.from({ length: 3 }, async () => {
                     while (!cancelled && next < changes.length) {
                         const record = changes[next++];
+                        planStep('quickSettings', record.id, 'Einstellungen speichern');
                         try {
                             const active = record.form.querySelector(
                                 'input[type="checkbox"][name="building[active]"]');
@@ -2779,12 +2893,14 @@ const KNOWN_VEHICLES = new Map([
                             successful++;
                         } catch (error) {
                             errors++;
+                            planIssue('quickSettings', record.id, 'Speichern', error.message);
                             record.state.textContent = `Speichern fehlgeschlagen: ` +
                                 error.message;
                             moduleError('Leitstellen-Einstellungen',
                                 `Speichern · ${buildingLabel(record.id)}`, error);
                         }
                         done++;
+                        manualDone('quickSettings', successful, errors);
                         quickFill.style.width =
                             `${Math.round(done / changes.length * 100)}%`;
                         quickStatus.textContent = `${done}/${changes.length} gespeichert` +
@@ -2792,8 +2908,7 @@ const KNOWN_VEHICLES = new Map([
                         await sleep(ACTION_DELAY);
                     }
                 }));
-                await loadBuildings(true);
-                drawCenters();
+                if (done) await afterBuildingChanges();
             } catch (error) {
                 errors++;
                 moduleError('Leitstellen-Einstellungen',
@@ -2844,7 +2959,7 @@ const KNOWN_VEHICLES = new Map([
 
         const stationPanel = panel(
             'Wachen auswählen',
-            'Jeweils 100 Wachen werden angezeigt.'
+            '100 Wachen pro Seite.'
         );
 
         const stationSearch = input(
@@ -2916,6 +3031,7 @@ const KNOWN_VEHICLES = new Map([
         }
 
         function drawStations() {
+            if (confirmedActions.has('recruit') && !busy) drawSourceCenters();
             const matches = matchingStations();
 
             stationPageIndex = Math.min(
@@ -2952,6 +3068,7 @@ const KNOWN_VEHICLES = new Map([
                     }
 
                     invalidate();
+                    if (confirmedActions.has('recruit')) drawSourceCenters();
 
                     stationCount.textContent =
                         `${fmt(selectedBuildings.size)} ausgewählt · ` +
@@ -3027,7 +3144,7 @@ const KNOWN_VEHICLES = new Map([
 
         extensionsPage.append(panel(
             'Erweiterungen',
-            'Fehlende Erweiterungen kaufen oder Status ändern.'
+            'Hake die Erweiterungen an, die du kaufen möchtest. Ob sie aktiv sein sollen, legst du daneben fest.'
         ));
 
         const extensionList = el('div', 'aio-compact-list');
@@ -3233,7 +3350,7 @@ const KNOWN_VEHICLES = new Map([
 
         vehiclesPage.append(panel(
             'Fahrzeuge & Personal',
-            'Feste Anzahl pro Wache. Leere Felder bleiben unverändert.'
+            'Der Sollbestand gilt je Wache und Fahrzeugtyp. Gekauft wird nur, was fehlt. Leere Felder bleiben unverändert.'
         ));
 
         const vehicleList = el('div','aio-compact-list');
@@ -3288,7 +3405,7 @@ const KNOWN_VEHICLES = new Map([
                 vehicleCatalogCache.set(type,options);
                 if (Number(buildingType.value)===type) { populateVehicleCatalog(); vehicleSearch.oninput(); }
             } catch (error) {
-                if (Number(buildingType.value)===type) vehicleCatalogStatus.textContent = 'Bekannte Fahrzeugtypen (Live-Ergänzung fehlgeschlagen)';
+                if (Number(buildingType.value)===type) vehicleCatalogStatus.textContent = 'Fahrzeugmarkt konnte nicht geladen werden. Die Liste zeigt die bekannten Fahrzeugtypen.';
             }
         }
 
@@ -3429,9 +3546,9 @@ const KNOWN_VEHICLES = new Map([
         const centralLoad = button('Gespeicherte Einstellungen laden');
         const centralTypeLabel = el('p', 'aio-muted');
         templatesPage.prepend(panel('Zentrale Einstellungen je Gebäudetyp',
-            'Gebäudetyp unter Wachen auswählen, Ausbau, Erweiterungen und Fahrzeug-Sollwerte in den jeweiligen Modulen bearbeiten und hier speichern.'),
+            'Wähle unter „Einstellungen“ den Gebäudetyp und lege dort Ausbaustufe, Erweiterungen und Fahrzeugbestand fest.'),
             centralTypeLabel, row(field('Namenspräfix', centralPrefix),
-            field('Personal-Soll', centralStaff), field('Automatische Werbung', centralHiring)), row(centralSave, centralLoad));
+            field('Soll-Personal', centralStaff), field('Automatische Werbung', centralHiring)), row(centralSave, centralLoad));
         function applyCentralSettings() {
             const type = buildingType.value;
             const cfg = centralSettings[type];
@@ -3723,8 +3840,6 @@ const KNOWN_VEHICLES = new Map([
         // =================================================
 
         const runPage = pages.get('run');
-        const includeCore = input('checkbox');
-        includeCore.checked = false;
         const corePhaseIds = ['level', 'extensions', 'state', 'vehicle', 'max', 'crew'];
         const queuedCorePhases = new Set();
         const queuedManualModules = new Set();
@@ -3733,7 +3848,7 @@ const KNOWN_VEHICLES = new Map([
 
         runPage.append(panel(
             'Gesamtlauf',
-            'Nur ausdrücklich hinzugefügte Module werden ausgeführt.'
+            'Mit „Gesamtvorschau“ prüfst du die Aufträge. Erst „Gesamtlauf starten“ führt sie aus.'
         ));
         const queuedModulesText = el('p', 'aio-muted', 'Noch keine Module hinzugefügt.');
         const totalProgressText = el('p', 'aio-muted');
@@ -3764,7 +3879,6 @@ const KNOWN_VEHICLES = new Map([
         }
 
         function updateQueuedModules() {
-            includeCore.checked = queuedCorePhases.size > 0;
             const names = corePhaseIds.filter(id => queuedCorePhases.has(id))
                 .map(id => PHASES.find(phase => phase.id === id).title);
             if (recruitEnabled.checked) names.push('Personal verschieben');
@@ -3812,8 +3926,8 @@ const KNOWN_VEHICLES = new Map([
                 : pages.get('vehicles');
             target.append(panel(title,
                 id === 'max' || id === 'crew'
-                    ? 'Nur Fahrzeuge mit abweichendem Sollwert.'
-                    : 'Nur noch offene Änderungen.'),
+                    ? 'Die Vorgabe gilt je Fahrzeug.'
+                    : 'Die Vorschau zeigt, wo noch etwas zu tun ist.'),
                 row(preview, run, add), feedback);
         }
 
@@ -3838,6 +3952,251 @@ const KNOWN_VEHICLES = new Map([
             phaseText,
             planText
         );
+
+        // Planung verwendet ausschließlich die Daten der Gesamtvorschau.
+        const schedule = el('div', 'aio-schedule');
+        const liveStep = el('div', 'aio-live-step');
+        const moduleList = el('div');
+        const issueList = el('div');
+        schedule.hidden = true;
+        schedule.append(liveStep, moduleList, issueList);
+        runPage.append(schedule);
+        const boards = new Map();
+        let currentModule = '', workingOn = '';
+
+        function planGroups(id, core, snapshot) {
+            const groups = new Map();
+            const template = core?.template;
+            const jobs = core?.jobs ?? [];
+            const names = new Map(vehicleTypes);
+            const vt = type => names.get(Number(type)) ?? 'Typ ' + type;
+            function group(name, unit = '', size = core?.ids.length) {
+                if (!groups.has(name)) groups.set(name, { name, unit, size, sites: new Map(), amount: 0 });
+                const g = groups.get(name);
+                return (site, detail = '', count = 1) => {
+                    const key = Number(site);
+                    if (!g.sites.has(key)) g.sites.set(key, []);
+                    g.sites.get(key).push(detail);
+                    g.amount += count;
+                };
+            }
+            if (id === 'level' && template?.level != null) {
+                const add = group('Auf Stufe ' + template.level);
+                for (const j of jobs) if (j.level != null && !j.checkLevel)
+                    add(j.id, 'Stufe ' + levelOf(buildingById.get(j.id)) + ' → ' + j.level);
+                for (const j of jobs) if (j.checkLevel) group('Stufe vor Ort prüfen')(j.id);
+            } else if (id === 'extensions') {
+                const buy = rule => group(rule.name + ' · kaufen');
+                const toggle = rule => group(rule.name + (rule.enabled ? ' · aktivieren' : ' · deaktivieren'));
+                for (const rule of template?.extensions ?? []) {
+                    if (rule.buy) buy(rule);
+                    if (rule.enabled != null) toggle(rule);
+                }
+                for (const j of jobs) {
+                    for (const rule of j.extensionsBuy) buy(rule)(j.id);
+                    for (const rule of j.extensionsState) toggle(rule)(j.id);
+                    for (const rule of j.checkExtensions) group(rule.name + ' · Bestand prüfen')(j.id);
+                }
+            } else if (id === 'state' && template?.enabled != null) {
+                const add = group(template.enabled ? 'Aktivieren' : 'Deaktivieren');
+                for (const j of jobs) {
+                    if (j.checkEnabled) group('Status prüfen')(j.id);
+                    else if (j.buildingEnabled != null) add(j.id);
+                }
+            } else if (id === 'vehicle') {
+                const buy = rule => group(rule.name + ' · Soll ' + (rule.target ?? rule.count), 'Fahrzeuge');
+                for (const rule of template?.vehicles ?? []) if (rule.count != null) buy(rule);
+                for (const j of jobs) for (const p of j.purchases)
+                    buy(p)(j.id, p.before + ' → ' + p.target + ' (+' + p.missing + ')', p.missing);
+            } else if (id === 'crew' || id === 'max') {
+                const key = id === 'max' ? 'max' : 'crew';
+                for (const j of jobs) {
+                    for (const t of j.personnel) if (t[key + 'Needed'])
+                        group(t.name + ' · Soll ' + t[key + 'Target'], 'Fahrzeuge')(j.id, '#' + t.vehicleId);
+                    for (const rule of j.personnelAfterPurchase) if (rule[key] != null)
+                        group(rule.name + ' · nach Kauf prüfen', 'Fahrzeuge')(j.id, 'Soll ' + rule[key],
+                            j.purchases.find(p => p.type === rule.type)?.missing ?? 0);
+                }
+            } else if (id === 'recruit' && core?.recruitment) {
+                const { config, targets, selectedTargetIds, needs } = core.recruitment;
+                const add = label => group(label, 'Personen', selectedTargetIds.length);
+                if (config.mode === 'mixed') {
+                    for (const goal of config.goals) add(goal.label);
+                    for (const [site, missing] of needs) for (const goal of missing)
+                        add(goal.label)(site, '+' + goal.target, goal.target);
+                } else {
+                    const move = add('Ohne Ausbildung · Ziel ' + config.target);
+                    for (const t of targets) {
+                        if (t.personal_count == null || !Number.isFinite(Number(t.personal_count)))
+                            group('Personalbestand prüfen', '', selectedTargetIds.length)(t.id);
+                        else {
+                            const n = config.target - Number(t.personal_count);
+                            move(t.id, '+' + n, n);
+                        }
+                    }
+                }
+            } else if (snapshot) {
+                const rows = snapshot.plan ?? snapshot.tasks ?? snapshot.targets ?? [];
+                const manual = (name, unit = '') => group(name, unit, null);
+                for (const t of rows) {
+                    if (id === 'refit') manual(vt(snapshot.type) + ' · umrüsten', 'Fahrzeuge')(t.building, '#' + t.id);
+                    else if (id === 'vehicleDelete' || id === 'vehicleStatus')
+                        manual(vt(t.type) + (id === 'vehicleDelete' ? ' · löschen' : ' · FMS ' + t.target),
+                            'Fahrzeuge')(t.buildingId, t.name + ' (#' + t.id + ')');
+                    else if (id === 'sharing') manual((t.type === 'cells' ? 'Zellen' : 'Krankenhaus') + (snapshot.config.mode === 'share' ? ' · freigeben' : ' · zurückziehen'))(t.id);
+                    else if (id === 'quickSettings') manual('Leitstellen ändern')(t.id,
+                        (t.deactivate ? 'Inaktiv' : 'Aktiv') + (t.ownArea ? ' · eigene Einsätze' : ''));
+                    else manual('Geplante Änderungen')(t.id, [t.before, t.after].filter(Boolean).join(' → '));
+                }
+                if (id === 'trailer') {
+                    for (const t of snapshot.result.plan)
+                        manual('Zugfahrzeug zuweisen', 'Anhänger')(t.buildingId, t.name + ' → #' + t.towId);
+                    for (const t of snapshot.result.blocked)
+                        manual('Kein freies Zugfahrzeug', 'Anhänger')(t.buildingId, t.name);
+                }
+            }
+            return [...groups.values()];
+        }
+
+        // Große Auswahlen erst beim Öffnen und seitenweise in den DOM übernehmen.
+        function planDetails(title, columns, rows, cls = '') {
+            const wrap = el('details', 'aio-plan-details ' + cls);
+            const label = el('summary', '', title);
+            const body = el('div', 'aio-plan-scroll');
+            wrap.append(label, body);
+            let shown = 0;
+            const more = button('Weitere 100 anzeigen');
+            const table = el('table', 'aio-quick-table');
+            const head = el('tr');
+            for (const col of columns) head.append(el('th', '', col));
+            const data = el('tbody');
+            table.append(head, data);
+            body.append(table, more);
+            function draw(limit) {
+                while (shown < Math.min(limit, rows.length)) {
+                    const tr = el('tr');
+                    for (const value of rows[shown++]) tr.append(el('td', '', String(value || '–')));
+                    data.append(tr);
+                }
+                more.hidden = shown >= rows.length;
+            }
+            more.onclick = () => draw(shown + 100);
+            wrap.ontoggle = () => { if (wrap.open) draw(Math.max(100, shown)); };
+            return { wrap, label, update() { if (wrap.open) draw(Math.max(100, shown)); } };
+        }
+
+        function showDemand(board, groups) {
+            board.demand.replaceChildren();
+            for (const g of groups) {
+                const count = fmt(g.sites.size) + (g.size == null ? '' : ' / ' + fmt(g.size));
+                const sites = board.id === 'quickSettings' ? ' Leitstellen' : ' Wachen';
+                const title = g.name + ' · ' + count + sites + (g.unit ? ' · ' + fmt(g.amount) + ' ' + g.unit : '');
+                if (!g.sites.size) board.demand.append(el('div', 'aio-muted', title));
+                else {
+                    const rows = Array.from(g.sites, ([site, items]) =>
+                        [buildingLabel(site), items.filter(Boolean).join(', ') || g.name]);
+                    board.demand.append(planDetails(title, ['Wache / Leitstelle', 'Auftrag'], rows).wrap);
+                }
+            }
+        }
+
+        function paintBoard(row) {
+            const b = boards.get(row.id);
+            if (!b) return;
+            const state = row.status === 'warning' ? 'failed' : row.status;
+            const status = {running:'Läuft', pending:'Wartet', stopped:'Angehalten',
+                done:'Fertig', failed:'Fehler', skipped:'Kein Bedarf', blocked:'Nicht gestartet'}[state] ?? state;
+            if (state === 'running' && b.startedAt == null) b.startedAt = performance.now();
+            b.total = row.total;
+            b.processed = Math.min(row.total, row.done + (row.errors || 0));
+            b.node.dataset.state = state;
+            b.badge.textContent = status;
+            b.count.textContent = fmt(row.done) + ' / ' + fmt(row.total) + ' ' + b.unit + ' erfolgreich' +
+                (row.errors ? ' · ' + fmt(row.errors) + ' Fehler' : '') + (row.note ? ' · ' + row.note : '');
+            b.bar.style.width = (row.total ? Math.min(100, 100 * row.done / row.total) : 0) + '%';
+        }
+
+        function buildSchedule(plan) {
+            boards.clear();
+            moduleList.replaceChildren();
+            issueList.replaceChildren();
+            schedule.hidden = false;
+            liveStep.textContent = 'Klappe eine Zeile auf, um die betroffenen Wachen zu sehen. Oben im Modul siehst du, wie viele Aufträge erfolgreich waren.';
+            const core = plan.coreSnapshot;
+            function add(id, title, unit, total, snapshot) {
+                const node = el('section', 'aio-plan-module');
+                const head = el('div', 'aio-plan-head');
+                const count = el('span');
+                const badge = el('strong');
+                const track = el('div', 'aio-plan-track');
+                const bar = el('div');
+                const demand = el('div', 'aio-plan-demand');
+                head.append(el('strong', '', (boards.size + 1) + '. ' + title), count, badge);
+                track.append(bar);
+                node.append(head, track, demand);
+                moduleList.append(node);
+                const b = { id, title, unit, node, count, badge, bar, demand, issues: [], total, ok: 0, failed: 0 };
+                boards.set(id, b);
+                showDemand(b, planGroups(id, core, snapshot));
+                if (id === 'recruit' && core?.recruitSkippedReason) demand.append(el('div', '', core.recruitSkippedReason));
+                const later = core?.phaseIds.includes('vehicle') && (['trailer','vehicleStatus'].includes(id) ||
+                    (['crew','max'].includes(id) && core.jobs.some(j =>
+                        j.personnelAfterPurchase.some(rule => rule[id] != null))));
+                if (later) demand.append(el('div', 'aio-muted', 'Nach dem Fahrzeugkauf wird die Anzahl neu berechnet.'));
+                paintBoard({ id, total, done: 0, status: total || later ? 'pending' : 'skipped' });
+            }
+            for (const p of PHASES) if (queuedCorePhases.has(p.id) || (p.id === 'recruit' && recruitEnabled.checked))
+                add(p.id, p.title, p.unit, core?.phaseIds.includes(p.id) ? progressCards[p.id].total : 0);
+            for (const m of plan.manual) add(m.id, m.title,
+                m.id === 'quickSettings' ? 'Leitstellen' : m.id === 'trailer' ? 'Anhänger' :
+                m.id.startsWith('vehicle') || m.id === 'refit' ? 'Fahrzeuge' : 'Wachen', m.count, m.snapshot);
+        }
+
+        function planIssue(id, site, task, reason) {
+            if (!scheduleRunning) return;
+            const b = boards.get(id);
+            const owner = b ?? globalIssues;
+            owner.issues.push([site ? buildingLabel(site) : 'Gesamtlauf', task, reason]);
+            if (!owner.details) {
+                owner.details = planDetails('', ['Wache / Leitstelle', 'Schritt / Fahrzeug', 'Grund'], owner.issues, 'aio-plan-errors');
+                (b?.node ?? issueList).append(owner.details.wrap);
+            }
+            owner.details.label.textContent = (b?.title ?? 'Gesamtlauf') + ' · ' + fmt(owner.issues.length) + ' Fehlerdetails';
+            owner.details.update();
+        }
+
+        let globalIssues = { issues: [] };
+        function planStep(id, site, task) {
+            if (!scheduleRunning) return;
+            if (id !== currentModule) planText.textContent = '';
+            currentModule = id;
+            workingOn = task;
+            const title = boards.get(id)?.title;
+            liveStep.textContent = [title, site && buildingLabel(site), task === title ? '' : task]
+                .filter(Boolean).join(' · ');
+        }
+
+        // Die Schätzung beginnt bei jedem Modul neu. Künftige Module haben noch keine Messwerte.
+        function moduleProgressText(board, now) {
+            if (!board || board.node.dataset.state !== 'running' || !board.total) return '';
+            const { processed, total, unit, startedAt } = board;
+            const label = 'Aktuelles Modul · ' + fmt(processed) + ' / ' + fmt(total) + ' ' + unit + ' bearbeitet';
+            if (processed >= total) return label;
+            if (processed < Math.min(3, total - 1) || !processed || startedAt == null)
+                return label + ' · Restzeit wird ermittelt';
+            const seconds = (now - startedAt) / 1000 / processed * (total - processed);
+            return label + ' · Restzeit im Modul ca. ' + durationText(Math.max(1, seconds));
+        }
+
+        function manualDone(id, ok, errors) {
+            if (!scheduleRunning) return;
+            const b = boards.get(id);
+            if (!b) return;
+            b.ok = ok;
+            b.failed = errors;
+            paintBoard({ id, done: ok, total: b.total, errors, status: 'running' });
+        }
+
 
         function drawSummary() {
             summary.replaceChildren();
@@ -3878,6 +4237,7 @@ const KNOWN_VEHICLES = new Map([
         }
 
         function setPhase(message) {
+            if (scheduleRunning) return;
             phaseText.textContent = message;
             setStatus(message);
         }
@@ -4348,7 +4708,7 @@ const KNOWN_VEHICLES = new Map([
 
                 if (template?.vehicles.length) {
                     previewStep = 'Fahrzeug-API abgleichen';
-                    await loadVehicles(true);
+                    await previewVehicles();
                 }
 
                 if (template) {
@@ -4376,7 +4736,7 @@ const KNOWN_VEHICLES = new Map([
                 }
 
                 log(
-                    '--- Soll-Ist-Ausführungsplan ---'
+                    '--- Offene Aufträge je Wache ---'
                 );
 
                 const jobs = [];
@@ -4469,9 +4829,9 @@ const KNOWN_VEHICLES = new Map([
                     if (template && !matching) {
                         recruitSkippedReason =
                             'Personalverschiebung nicht eingeplant: ' +
-                            `Unter „Personal“ sind ${recruitType.selectedOptions[0]
+                            `Als Ziel sind ${recruitType.selectedOptions[0]
                                 ?.textContent ?? 'andere Zielwachen'} eingestellt, ` +
-                            'unter „Gebäude“ ist keine passende Wache ' +
+                            'unter „Einstellungen“ ist keine passende Wache ' +
                             'ausgewählt. Andere Phasen bleiben erhalten.';
                         recruitStatus.textContent = recruitSkippedReason;
                         log(`HINWEIS ${recruitSkippedReason}`);
@@ -4519,8 +4879,8 @@ const KNOWN_VEHICLES = new Map([
                 );
 
                 if (template) {
-                    log(`${recruitment ? 'Kernaufgaben bereits erledigt' :
-                        'Vollständig fertig'}: ${fmt(skipped)}`);
+                    log(`${recruitment ? 'Wachen ohne offene Bau- oder Fahrzeugaufträge' :
+                        'Wachen ohne offene Aufträge'}: ${fmt(skipped)}`);
                     log(`${fmt(phaseOneSkipped)} Wachen ohne Gebäude- ` +
                         'oder Kaufaktionen.');
                 }
@@ -4589,9 +4949,9 @@ const KNOWN_VEHICLES = new Map([
 
                 planText.textContent = phaseSummary.length
                     ? (template
-                        ? `${fmt(skipped)} Wachen ohne Kernaufgaben · `
+                        ? `${fmt(skipped)} Wachen ohne offene Bau- oder Fahrzeugaufträge · `
                         : '') + phaseSummary.join(' · ')
-                    : 'Alle ausgewählten Wachen sind bereits fertig.';
+                    : 'An den ausgewählten Wachen ist nichts mehr zu tun.';
 
                 if (recruitSkippedReason) {
                     planText.textContent += ` · ${recruitSkippedReason}`;
@@ -4604,6 +4964,7 @@ const KNOWN_VEHICLES = new Map([
                 log(`${phaseIds.length} benötigte Arbeitsphasen erstellt.`);
 
             } catch (error) {
+                invalidate();
                 moduleError('Vorschau', previewStep, error, planText);
                 setStatus(`Vorschau fehlgeschlagen · ${previewStep}`);
             } finally {
@@ -4618,9 +4979,7 @@ const KNOWN_VEHICLES = new Map([
 
         function check() {
             if (cancelled) {
-                throw new Error(
-                    'Ablauf angehalten.'
-                );
+                throw new DOMException('Ablauf angehalten.', 'AbortError');
             }
         }
 
@@ -4655,6 +5014,7 @@ const KNOWN_VEHICLES = new Map([
 
                     const expected = job.level;
 
+                    planStep(stage, id, 'Stufe ' + expected + ' kaufen');
                     await act(
                         `Ausbaustufe ${expected} kaufen`,
                         () => postCredit(
@@ -4676,10 +5036,10 @@ const KNOWN_VEHICLES = new Map([
             // Der Sammel-Cache wird inkrementell aktualisiert. Gerade
             // gekaufte Erweiterungen deshalb vor dem Kauf am einzelnen
             // Gebäude live prüfen.
-            const liveBefore = await liveBuilding(id);
+            let liveBefore = await liveBuilding(id);
 
             if (!Array.isArray(liveBefore.extensions)) {
-                throw new Error('Live-Erweiterungsbestand unbekannt.');
+                throw new Error('Die Erweiterungen dieser Wache konnten nicht geladen werden.');
             }
 
             const buyRules = [
@@ -4714,10 +5074,11 @@ const KNOWN_VEHICLES = new Map([
             }
 
             for (const rule of buyRules) {
+                planStep(stage, id, rule.name + ' kaufen');
                 check();
 
                 if (extension(liveBefore, rule.type)) {
-                    log(`  ${rule.name}: bereits vorhanden (Live-API)`);
+                    log(`  ${rule.name}: bereits an der Wache vorhanden`);
                     continue;
                 }
 
@@ -4730,6 +5091,7 @@ const KNOWN_VEHICLES = new Map([
                     const current = await liveBuilding(id);
 
                     if (extension(current, rule.type)) {
+                        liveBefore = current;
                         log(`  ${rule.name}: inzwischen vorhanden`);
                         continue;
                     }
@@ -4744,8 +5106,8 @@ const KNOWN_VEHICLES = new Map([
 
                     throw new Error(
                         `${rule.name} (Typ-ID ${rule.type}): weder im ` +
-                        'Live-Bestand noch als Kaufangebot gefunden. ' +
-                        `Live-IDs: ${liveTypes || 'keine'}`
+                        'Bestand noch im Kaufmenü gefunden. ' +
+                        `Vorhandene Erweiterungs-IDs: ${liveTypes || 'keine'}`
                     );
                 }
 
@@ -4754,7 +5116,7 @@ const KNOWN_VEHICLES = new Map([
                     () => postCredit(url, 'post')
                 );
 
-                await confirmChange(
+                liveBefore = await confirmChange(
                     () => liveBuilding(id),
                     value =>
                         Boolean(
@@ -4765,9 +5127,10 @@ const KNOWN_VEHICLES = new Map([
             }
 
             for (const rule of stateRules) {
+                planStep(stage, id, rule.name + (rule.enabled ? ' aktivieren' : ' deaktivieren'));
                 check();
 
-                const live = await liveBuilding(id);
+                const live = liveBefore;
                 const existing = extension(
                     live,
                     rule.type
@@ -4809,7 +5172,7 @@ const KNOWN_VEHICLES = new Map([
                     () => postCredit(url, 'post')
                 );
 
-                await confirmChange(
+                liveBefore = await confirmChange(
                     () => liveBuilding(id),
                     value =>
                         extension(
@@ -4823,32 +5186,16 @@ const KNOWN_VEHICLES = new Map([
             }
 
             if (stage === 'state' && job.buildingEnabled != null) {
-                let needsChange = true;
-
-                if (job.checkEnabled) {
-                    const live =
-                        await liveBuilding(id);
-
-                    if (
-                        typeof live.enabled !==
-                        'boolean'
-                    ) {
-                        throw new Error(
-                            'Gebäudestatus unbekannt.'
-                        );
-                    }
-
-                    needsChange =
-                        live.enabled !==
-                        job.buildingEnabled;
-                }
-
-                if (needsChange) {
+                // Der Spiel-Link schaltet um. Ein inzwischen passender Status muss erhalten bleiben.
+                const live = await liveBuilding(id);
+                check();
+                if (typeof live.enabled !== 'boolean') throw new Error('Gebäudestatus unbekannt.');
+                if (live.enabled !== job.buildingEnabled) {
                     await act(
                         job.buildingEnabled
                             ? 'Gebäude aktivieren'
                             : 'Gebäude deaktivieren',
-                        () => toggleBuilding(id)
+                        () => toggleBuilding(id, check)
                     );
 
                     await confirmChange(
@@ -4863,6 +5210,7 @@ const KNOWN_VEHICLES = new Map([
 
             if (stage === 'vehicle') {
             for (const purchase of job.purchases) {
+                planStep(stage, id, purchase.name + ' · Kaufangebot prüfen');
                 check();
 
                 let missing =
@@ -4905,6 +5253,7 @@ const KNOWN_VEHICLES = new Map([
                         available
                     );
 
+                    planStep(stage, id, purchase.name + ' · ' + quantity + ' kaufen');
                     await act(
                         `${purchase.name}: ${quantity} kaufen ` +
                         `(Massenkauf ${entry.requests + 1})`,
@@ -4952,11 +5301,18 @@ const KNOWN_VEHICLES = new Map([
                 '\n--- Fahrzeugprüfung nach dem Kauf ---'
             );
 
+            planStep('vehicle', null, 'Käufe bestätigen');
+            if (scheduleRunning) {
+                const phase = progressCards.vehicle;
+                paintBoard({id:'vehicle', status:'running', total:phase.total,
+                    done:Math.max(0, phase.done - phase.errors), errors:phase.errors, note:'Käufe prüfen'});
+            }
             setPhase(
                 'Fahrzeug-API synchronisieren'
             );
 
-            await loadVehicles(true);
+            await readVehicleChanges();
+            if (runRefresh) runRefresh.purchases = true;
 
             for (const entry of ledger.values()) {
                 const actual = vehiclesOf(
@@ -4964,6 +5320,7 @@ const KNOWN_VEHICLES = new Map([
                     entry.type
                 ).length;
 
+                entry.actual = actual;
                 entry.confirmed =
                     actual >= entry.expected;
 
@@ -4978,6 +5335,11 @@ const KNOWN_VEHICLES = new Map([
                     `${entry.before} → ${actual} · ` +
                     `Soll ${entry.expected}`
                 );
+                if (!entry.confirmed) planIssue('vehicle', entry.buildingId, entry.name, 'Soll ' + entry.expected + ' · Ist ' + actual + ' · Kauf nicht bestätigt');
+            }
+            const missing = [...ledger.values()].filter(entry => !entry.confirmed);
+            if (missing.length) {
+                throw new Error(fmt(missing.length) + ' Fahrzeugkäufe nicht bestätigt.');
             }
         }
 
@@ -4988,69 +5350,36 @@ const KNOWN_VEHICLES = new Map([
         function createPersonnelQueue(
             snapshot,
             ledger,
-            phaseOneSuccessful,
+            failedBuildings, failedPurchases,
             verificationFailed
         ) {
             const tasks = [];
 
             for (const job of snapshot.jobs) {
-                if (!job.hasPersonnel) {
+                if (!job.hasPersonnel) continue;
+                if (failedBuildings.has(job.id) && !failedPurchases.has(job.id)) {
+                    log('Personal übersprungen: ' + buildingLabel(job.id) + ' · Gebäudeaktion fehlgeschlagen.');
                     continue;
                 }
 
-                /* Reine Personalaufträge benötigen keine Gebäude- oder
-                 * Kaufphase. Fehlerhafte Gebäudeaktionen sperren hingegen
-                 * die abhängigen Personalaufträge dieser Wache. */
+                const purchaseBlocked = failedPurchases.has(job.id) ||
+                    (verificationFailed && job.purchases.length > 0) ||
+                    job.purchases.some(p => !ledger.get(purchaseKey(job.id, p.type))?.confirmed);
 
-                const phaseOneOkay =
-                    !job.hasPhaseOne ||
-                    phaseOneSuccessful.has(job.id);
-
-                if (!phaseOneOkay) {
-                    log(
-                        `Personal übersprungen: ${buildingLabel(job.id)} · ` +
-                        'Gebäude- oder Kaufaktion nicht erfolgreich.'
-                    );
-
-                    continue;
-                }
-
-                const hasPurchases =
-                    job.purchases.length > 0;
-
-                if (
-                    hasPurchases &&
-                    verificationFailed
-                ) {
-                    log(
-                        `Personal übersprungen: ${buildingLabel(job.id)} · ` +
-                        'Fahrzeugprüfung fehlgeschlagen.'
-                    );
-
-                    continue;
-                }
-
-                const failedPurchase =
-                    job.purchases.some(purchase => {
-                        const entry = ledger.get(
-                            purchaseKey(
-                                job.id,
-                                purchase.type
-                            )
-                        );
-
-                        return (
-                            !entry ||
-                            !entry.confirmed
-                        );
-                    });
-
-                if (failedPurchase) {
-                    log(
-                        `Personal übersprungen: ${buildingLabel(job.id)} · ` +
-                        'Fahrzeugkauf nicht bestätigt.'
-                    );
-
+                if (purchaseBlocked) {
+                    // Nur schon in der Vorschau enthaltene Fahrzeuge derselben Wache und desselben Typs.
+                    // Keine neuen IDs, keine Besatzungsänderung und kein weiterer Kaufversuch.
+                    const existing = job.personnel.filter(t => t.maxNeeded && !t.isNew);
+                    if (existing.length) {
+                        const local = new Map(vehiclesAt(job.id).map(v => [Number(v.id), vehicleType(v)]));
+                        for (const task of existing) {
+                            if (local.get(task.vehicleId) !== Number(task.vehicleType)) {
+                                log('Maximalpersonal: Fahrzeug #' + task.vehicleId + ' nicht mehr an dieser Wache oder anderer Typ.');
+                                continue;
+                            }
+                            tasks.push({ ...task, crewNeeded: false });
+                        }
+                    }
                     continue;
                 }
 
@@ -5150,6 +5479,7 @@ const KNOWN_VEHICLES = new Map([
                         `${buildingLabel(task.buildingId)} · ` +
                         `${task.name} #${task.vehicleId}`;
 
+                    planStep('max', task.buildingId, task.name + ' #' + task.vehicleId);
                     setPhase(
                         `Maximalpersonal: ${done + 1}/${maxTasks.length}`
                     );
@@ -5192,7 +5522,9 @@ const KNOWN_VEHICLES = new Map([
                             );
                         }
                     } catch (exception) {
+                        if (cancelled && exception.name === 'AbortError') return;
                         error = true;
+                        planIssue('max', task.buildingId, task.name + ' #' + task.vehicleId, exception.message);
                         onError('Maximalpersonal', detail, exception);
 
                         log(
@@ -5265,6 +5597,7 @@ const KNOWN_VEHICLES = new Map([
                     `${buildingLabel(task.buildingId)} · ` +
                     `${task.name} #${task.vehicleId}`;
 
+                planStep('crew', task.buildingId, task.name + ' #' + task.vehicleId);
                 setPhase(
                     `Personalzuweisung: ${done + 1}/${crewTasks.length}`
                 );
@@ -5289,7 +5622,9 @@ const KNOWN_VEHICLES = new Map([
                         check
                     );
                 } catch (exception) {
+                    if (cancelled && exception.name === 'AbortError') break;
                     error = true;
+                    planIssue('crew', task.buildingId, task.name + ' #' + task.vehicleId, exception.message);
                     onError('Personalzuweisung', detail, exception);
 
                     log(
@@ -5335,7 +5670,7 @@ const KNOWN_VEHICLES = new Map([
                 invalidate();
 
                 log(
-                    'Vorschau älter als fünf Minuten. ' +
+                    'Vorschau älter als ' + PLAN_MAX_AGE / 60000 + ' Minuten. ' +
                     'Bitte neu erstellen.'
                 );
 
@@ -5350,7 +5685,7 @@ const KNOWN_VEHICLES = new Map([
 
             if (!snapshot.jobs.length && !snapshot.recruitment?.targets.length) {
                 log(
-                    'Alle ausgewählten Wachen sind bereits fertig.'
+                    'An den ausgewählten Wachen ist nichts mehr zu tun.'
                 );
 
                 setStatus(
@@ -5380,7 +5715,7 @@ const KNOWN_VEHICLES = new Map([
             });
 
             if (!suppressCoreConfirm && !window.confirm(
-                `${snapshot.jobs.length} Wachen mit Kernaufgaben` +
+                `${snapshot.jobs.length} Wachen mit Bau- oder Fahrzeugaufträgen` +
                 (snapshot.recruitment
                     ? `, ${snapshot.recruitment.targets.length} Personal-Zielwachen`
                     : '') + '.\n\n' +
@@ -5403,13 +5738,13 @@ const KNOWN_VEHICLES = new Map([
             showPhaseCards(snapshot.phaseIds);
 
             const ledger = new Map();
-            const phaseOneSuccessful = new Set();
+            const failedPurchases = new Set();
             const runErrors = [];
 
             let failed = 0;
             let verificationFailed = false;
             let runStarted = false;
-            let runStep = 'Ablauf-Sperre prüfen';
+            let runStep = 'Prüfen, ob schon ein Lauf aktiv ist';
 
             try {
                 if (!navigator.locks?.request) {
@@ -5455,7 +5790,9 @@ const KNOWN_VEHICLES = new Map([
                                 const detail = buildingLabel(job.id);
                                 let error = false;
 
+                                planStep(stage, job.id, config.title);
                                 if (failedBuildings.has(job.id)) {
+                                    planIssue(stage, job.id, config.title, 'Übersprungen wegen Fehler im vorherigen Schritt');
                                     log(`Übersprungen ${detail}: vorheriger Schritt fehlgeschlagen.`);
                                     error = true;
                                 } else {
@@ -5472,9 +5809,12 @@ const KNOWN_VEHICLES = new Map([
                                     try {
                                         await runBuildingJob(job, ledger, stage);
                                     } catch (exception) {
+                                        if (cancelled && exception.name === 'AbortError') break;
+                                        planIssue(stage, job.id, workingOn, exception.message);
                                         failed++;
                                         error = true;
                                         failedBuildings.add(job.id);
+                                        if (stage === 'vehicle') failedPurchases.add(job.id);
                                         runErrors.push(
                                             `${config.title} · ${detail}: ` +
                                             exception.message
@@ -5495,23 +5835,25 @@ const KNOWN_VEHICLES = new Map([
                             if (cancelled) break;
                         }
 
-                        for (const job of snapshot.buildingJobs) {
-                            if (!failedBuildings.has(job.id)) {
-                                phaseOneSuccessful.add(job.id);
-                            }
-                        }
-
                         // =================================
                         // KAUFBESTÄTIGUNG NUR BEI KÄUFEN
                         // =================================
 
-                        if (ledger.size) {
+                        if ([...ledger.values()].some(entry => entry.requests > 0)) {
                             runStep = 'Fahrzeugkäufe bestätigen';
                             try {
                                 await verifyPurchases(
                                     ledger
                                 );
                             } catch (exception) {
+                                for (const entry of ledger.values()) {
+                                    if (!entry.requests || entry.confirmed || failedBuildings.has(entry.buildingId)) continue;
+                                    if (entry.actual == null) planIssue('vehicle', entry.buildingId, entry.name, exception.message);
+                                }
+                                const uncertain = new Set([...ledger.values()].filter(entry =>
+                                    entry.requests && !entry.confirmed && !failedBuildings.has(entry.buildingId)
+                                ).map(entry => entry.buildingId));
+                                progressCards.vehicle.unconfirmed = uncertain.size;
                                 verificationFailed = true;
                                 failed++;
                                 runErrors.push(
@@ -5522,6 +5864,14 @@ const KNOWN_VEHICLES = new Map([
                                     'FEHLER Fahrzeugprüfung: ' +
                                     exception.message
                                 );
+                            }
+                            if (scheduleRunning) {
+                                const phase = progressCards.vehicle;
+                                const missing = phase.unconfirmed || 0;
+                                paintBoard({ id: 'vehicle', total: phase.total,
+                                    done: Math.max(0, phase.done - phase.errors - missing),
+                                    errors: phase.errors + (verificationFailed ? missing || 1 : 0),
+                                    status: verificationFailed ? 'failed' : phase.status });
                             }
                         } else if (snapshot.phaseIds.includes('vehicle')) {
                             log(
@@ -5546,10 +5896,28 @@ const KNOWN_VEHICLES = new Map([
                             ? createPersonnelQueue(
                                 snapshot,
                                 ledger,
-                                phaseOneSuccessful,
+                                failedBuildings, failedPurchases,
                                 verificationFailed
                             )
                             : [];
+
+                        if (hasPersonnelPhases && scheduleRunning && (failedBuildings.size || snapshot.phaseIds.includes('vehicle'))) {
+                            // Kaufabhängige Vorschau durch die tatsächlich eingeplanten Aufträge ersetzen.
+                            const bySite = new Map();
+                            for (const task of tasks) {
+                                const id = task.buildingId;
+                                if (!bySite.has(id)) bySite.set(id, { id, personnel: [], personnelAfterPurchase: [] });
+                                bySite.get(id).personnel.push(task);
+                            }
+                            const actual = { ids: snapshot.ids, jobs: [...bySite.values()] };
+                            for (const id of ['max', 'crew']) {
+                                const board = boards.get(id);
+                                if (!board || !snapshot.phaseIds.includes(id)) continue;
+                                board.total = tasks.filter(task => task[id + 'Needed']).length;
+                                showDemand(board, planGroups(id, actual));
+                                paintBoard({ id, total: board.total, done: 0, status: board.total ? 'pending' : 'skipped' });
+                            }
+                        }
 
                         if (hasPersonnelPhases) {
                             log('\n--- Personalplanung ---');
@@ -5691,12 +6059,16 @@ const KNOWN_VEHICLES = new Map([
                     verificationFailed,
                     fatal: false
                 };
+                const transfer = progressCards.recruit.transfers;
                 showCompletion(snapshot.scope === 'total'
                     ? 'Gesamtlauf'
                     : PHASES.find(phase => phase.id === snapshot.scope)
                         ?.title ?? 'Modul',
                     lastCoreResult.done,
-                    failed, cancelled);
+                    failed, cancelled, snapshot.scope === 'recruit' && transfer ? [{
+                        title: 'Bestätigte Übernahmen', done: transfer.confirmed, total: transfer.expected,
+                        errors: failed, status: cancelled ? 'stopped' : failed ? 'failed' : 'done'
+                    }] : []);
 
             } catch (error) {
                 if (cancelled) {
@@ -5741,8 +6113,8 @@ const KNOWN_VEHICLES = new Map([
         const buildingToolsPage = pages.get('buildingTools');
         const toolsIntro = panel(
             'Wachen-Aktionen',
-            'Gilt nur für die im Tab Gebäude ausgewählten Wachen. ' +
-            'Jede Aktion wird zunächst als Vorschau angezeigt.'
+            'Wähle die Wachen unter „Einstellungen“ aus. ' +
+            'Prüfe vor dem Start die Vorschau.'
         );
         const toolsTargetCenter = select([
             ['', 'Ziel-Leitstelle wählen']
@@ -5758,7 +6130,7 @@ const KNOWN_VEHICLES = new Map([
         const toolsStaffTarget = input('number', 'Soll-Personal');
         const toolsAutomatic = input('checkbox');
         const toolsStaffPreview = button('Wachenpersonal: Vorschau');
-        const toolsStaffRun = button('Personal-Soll setzen', 'primary');
+        const toolsStaffRun = button('Soll-Personal festlegen', 'primary');
         const toolsActivatePreview = button('Aktivieren: Vorschau');
         const toolsActivateRun = button('Wachen aktivieren', 'primary');
         const toolsDeactivatePreview = button('Deaktivieren: Vorschau');
@@ -5777,7 +6149,7 @@ const KNOWN_VEHICLES = new Map([
 
         buildingToolsPage.append(
             toolsIntro,
-            panel('Verschieben', 'Zuordnung zur Ziel-Leitstelle ändern.'),
+            panel('Verschieben', 'Ohne Namensfilter verschiebst du die ausgewählten Wachen. Mit Filter verschiebst du alle Treffer in den gewählten Leitstellen, auch bei anderen Gebäudetypen.'),
             row(
                 field('Ziel-Leitstelle', toolsTargetCenter),
                 field('Namensfilter (leer: ausgewählte Wachen)', toolsMoveName),
@@ -5785,7 +6157,7 @@ const KNOWN_VEHICLES = new Map([
                 toolsMoveRun
             ),
             panel('Umbenennen',
-                'Name mit fortlaufender Nummer; Reihenfolge nach Gebäude-ID.'
+                'Die Wachen werden nach Gebäude-ID sortiert und ab der Startnummer durchnummeriert.'
             ),
             row(
                 field('Orts-/Namenszusatz', toolsName),
@@ -5795,7 +6167,7 @@ const KNOWN_VEHICLES = new Map([
                 toolsRenameRun
             ),
             panel('Wachenpersonal',
-                'Soll-Personal setzen und bei Bedarf automatische Werbung starten.'
+                'Lege fest, wie viel Personal jede Wache haben soll. Bei Bedarf kannst du gleichzeitig die automatische Werbung starten.'
             ),
             row(
                 field('Soll-Personal', toolsStaffTarget),
@@ -5813,7 +6185,7 @@ const KNOWN_VEHICLES = new Map([
                 toolsDeactivateRun
             ),
             panel('Löschen',
-                'Unwiderruflich. Nur nach erneuter Prüfung der Vorschau.'
+                'Prüfe die Liste vor dem Start. Gelöschte Wachen lassen sich nicht wiederherstellen.'
             ),
             row(
                 field('Ab Wache Nr.', toolsDeleteStart),
@@ -5968,8 +6340,13 @@ const KNOWN_VEHICLES = new Map([
             const target = Number(toolsStaffTarget.value);
             const candidates = selectedToolBuildings().filter(building =>
                 needsStaffAction(building, target, toolsAutomatic.checked));
-            const centersToLoad = [...new Set(candidates
-                .map(building => centerId(building)))];
+            const needsHiring = new Map();
+            for (const building of candidates) {
+                const center = centerId(building);
+                needsHiring.set(center, Boolean(needsHiring.get(center) ||
+                    (toolsAutomatic.checked && !hasAutomaticHiring(building))));
+            }
+            const centersToLoad = [...needsHiring.keys()];
             if (centersToLoad.some(id => !id)) {
                 throw new Error('Leitstelle einer Wache nicht bekannt.');
             }
@@ -5982,10 +6359,7 @@ const KNOWN_VEHICLES = new Map([
                 while (!cancelled && next < centersToLoad.length) {
                     const center = centersToLoad[next++];
                     try {
-                        const requireHire = toolsAutomatic.checked &&
-                            candidates.some(building =>
-                                centerId(building) === center &&
-                                !hasAutomaticHiring(building));
+                        const requireHire = needsHiring.get(center);
                         const rows = await loadStaffCenterRows(
                             center, requireHire);
                         for (const [id, state] of rows) result.set(id, state);
@@ -6027,7 +6401,7 @@ const KNOWN_VEHICLES = new Map([
                 : selectedToolBuildings();
 
             if (!chosen.length) {
-                throw new Error('Im Tab Gebäude erst Wachen auswählen.');
+                throw new Error('Wähle unter „Einstellungen“ zuerst die Wachen aus.');
             }
 
             if (kind === 'move') {
@@ -6053,7 +6427,7 @@ const KNOWN_VEHICLES = new Map([
 
                 if (!Number.isSafeInteger(start) || start < 0 ||
                     !Number.isSafeInteger(digits) || digits < 1 || digits > 8) {
-                    throw new Error('Namensstamm, Startnummer und Stellen prüfen.');
+                    throw new Error('Die Startnummer muss mindestens 0 sein. Wähle 1 bis 8 Stellen.');
                 }
 
                 const counters = new Map();
@@ -6213,8 +6587,9 @@ const KNOWN_VEHICLES = new Map([
                     throw new Error('Aktueller Gebäudestatus unbekannt.');
                 }
 
+                if (cancelled) return false;
                 if (current.enabled !== item.desired) {
-                    await toggleBuilding(item.id);
+                    await toggleBuilding(item.id, check);
                     await confirmChange(
                         async () => (await liveBuilding(item.id)).enabled,
                         enabled => enabled === item.desired,
@@ -6228,6 +6603,7 @@ const KNOWN_VEHICLES = new Map([
             if (kind === 'delete') {
                 const current = await liveBuilding(item.id);
 
+                if (cancelled) return false;
                 if (String(current.caption ?? current.name ?? '') !==
                     String(item.before)) {
                     throw new Error(
@@ -6268,7 +6644,8 @@ const KNOWN_VEHICLES = new Map([
                     }
                 }
 
-                if (item.needsAutomatic && !cancelled) {
+                if (item.needsAutomatic) {
+                    if (cancelled) return false;
                     const href = staffRows?.get(item.id)?.href ||
                         `/buildings/${item.id}/hire_do/automatic`;
 
@@ -6369,6 +6746,7 @@ const KNOWN_VEHICLES = new Map([
             }
 
             const staffRows = staffCenterRows;
+            let partialStaffUpdate = false;
             clearToolPreview();
             cancelled = false;
             setBusy(true, true);
@@ -6393,16 +6771,23 @@ const KNOWN_VEHICLES = new Map([
                             if (cancelled) break;
                             const item = plan[index];
                             const label = buildingLabel(item.id);
+                            planStep('tool:' + kind, item.id, item.after ?? toolTitles[kind]);
                             toolsStatus.textContent =
                                 `${toolTitles[kind]}: ${index + 1}/` +
                                 `${plan.length} gestartet · ${label}`;
                             try {
-                                await toolRequest(kind, item, staffRows);
+                                if (await toolRequest(kind, item, staffRows) === false) {
+                                    if (kind === 'staff' && item.needsTarget) partialStaffUpdate = true;
+                                    log('Angehalten · ' + label + ' · Auftrag nicht vollständig ausgeführt.');
+                                    break;
+                                }
                                 done++;
                                 log(`OK ${toolTitles[kind]} ${label}: ` +
                                     `${item.before} → ${item.after}`);
                             } catch (error) {
+                                if (cancelled && error.name === 'AbortError') break;
                                 failed++;
+                                planIssue('tool:' + kind, item.id, item.after ?? toolTitles[kind], error.message);
                                 log(`FEHLER ${toolTitles[kind]} ${label}: ` +
                                     error.message);
                             }
@@ -6411,6 +6796,7 @@ const KNOWN_VEHICLES = new Map([
                                 `${done + failed}/${plan.length} · ` +
                                 `${done} erfolgreich · ${failed} Fehler · ` +
                                 label;
+                            manualDone('tool:' + kind, done, failed);
                             toolsProgressFill.style.width =
                                 `${Math.round((done + failed) /
                                     plan.length * 100)}%`;
@@ -6422,20 +6808,7 @@ const KNOWN_VEHICLES = new Map([
                     `${failed} Fehler${cancelled ? ', angehalten' : ''}.`);
 
                 invalidate();
-                await loadBuildings(true);
-                for (const id of selectedBuildings) {
-                    const building = buildingById.get(Number(id));
-
-                    if (!building ||
-                        !selectedCenters.has(centerId(building)) ||
-                        Number(building.building_type) !==
-                            Number(buildingType.value)) {
-                        selectedBuildings.delete(id);
-                    }
-                }
-                drawCenters();
-                drawStations();
-                drawSummary();
+                if (done || failed || partialStaffUpdate) await afterBuildingChanges();
                 toolsStatus.textContent += cancelled
                     ? ' · angehalten'
                     : ' · abgeschlossen';
@@ -6499,7 +6872,7 @@ const KNOWN_VEHICLES = new Map([
         vehicleDeleteProgress.append(vehicleDeleteFill);
         vehicleToolsPage.append(
             panel('Fahrzeuge löschen',
-                'Löscht Fahrzeuge der ausgewählten Wachen. Unwiderruflich.'
+                '„Pro Wache behalten“ gibt an, wie viele Fahrzeuge dieses Typs bleiben. Die übrigen werden an den betroffenen Wachen endgültig gelöscht.'
             ),
             row(
                 field('Fahrzeugtyp', vehicleDeleteType),
@@ -6529,13 +6902,13 @@ const KNOWN_VEHICLES = new Map([
 
             if (!Number.isSafeInteger(keep) || keep < 0 ||
                 !Number.isSafeInteger(every) || every < 1) {
-                throw new Error('Anzahl pro Wache und Wachenabstand prüfen.');
+                throw new Error('Prüfe die Felder „Pro Wache behalten“ und „Jede n-te Wache“.');
             }
 
             const stations = selectedToolBuildings();
 
             if (!stations.length) {
-                throw new Error('Im Tab Gebäude erst Wachen auswählen.');
+                throw new Error('Wähle unter „Einstellungen“ zuerst die Wachen aus.');
             }
 
             return stations
@@ -6577,7 +6950,7 @@ const KNOWN_VEHICLES = new Map([
 
             try {
                 vehicleDeleteStatus.textContent = 'Fahrzeuge werden abgeglichen …';
-                await loadVehicles(true);
+                await previewVehicles();
                 const plan = vehicleDeletePlan();
 
 
@@ -6632,6 +7005,7 @@ const KNOWN_VEHICLES = new Map([
                         break;
                     }
 
+                    planStep('vehicleDelete', item.buildingId, item.name + ' #' + item.id);
                     try {
                         const currentResponse = await fetch(
                             `/api/v2/vehicles/${item.id}`,
@@ -6648,6 +7022,7 @@ const KNOWN_VEHICLES = new Map([
 
                         const payload = await currentResponse.json();
                         const current = payload.result ?? payload;
+                        if (cancelled) break;
 
                         if (Number(current.id) !== item.id ||
                             Number(current.building_id) !== item.buildingId ||
@@ -6683,10 +7058,12 @@ const KNOWN_VEHICLES = new Map([
                         success++;
                     } catch (error) {
                         errors++;
+                        planIssue('vehicleDelete', item.buildingId, item.name + ' #' + item.id, error.message);
                         log(`FEHLER Fahrzeuge löschen · ${item.name} ` +
                             `(${item.id}): ${error.message}`);
                     }
 
+                    manualDone('vehicleDelete', success, errors);
                     vehicleDeleteStatus.textContent =
                         `${success + errors}/${plan.length} · ` +
                         `${success} gelöscht · ${errors} Fehler`;
@@ -6696,7 +7073,10 @@ const KNOWN_VEHICLES = new Map([
                 }
 
                 invalidate();
-                await loadVehicles(true);
+                if (success || errors) {
+                    if (runRefresh) runRefresh.vehicles = true;
+                    else await loadVehicles();
+                }
                 vehicleDeleteStatus.textContent += cancelled
                     ? ' · angehalten'
                     : ' · abgeschlossen';
@@ -6741,13 +7121,13 @@ const KNOWN_VEHICLES = new Map([
         vehicleStatusProgress.append(vehicleStatusFill);
         vehicleToolsPage.append(
             panel('Fahrzeugstatus 2/6',
-                'Setzt Status 2 oder 6. Bei Status 6 können pro Wache ' +
-                'Fahrzeuge in Status 2 bleiben.'
+                'Mit Status 2 holst du Fahrzeuge aus Status 6 zurück. Beim Wechsel in Status 6 kannst du ' +
+                'je Wache Fahrzeuge ausnehmen.'
             ),
             row(
                 field('Fahrzeugtyp', vehicleStatusType),
                 field('Zielstatus', vehicleStatusTarget),
-                field('Pro Wache in 2 behalten', vehicleStatusKeep)
+                field('Bei Status 6 je Wache ausnehmen', vehicleStatusKeep)
             ),
             row(vehicleStatusPreview, vehicleStatusRun),
             vehicleStatusText,
@@ -6783,7 +7163,7 @@ const KNOWN_VEHICLES = new Map([
             const stations = selectedToolBuildings();
 
             if (!stations.length) {
-                throw new Error('Im Tab Gebäude erst Wachen auswählen.');
+                throw new Error('Wähle unter „Einstellungen“ zuerst die Wachen aus.');
             }
 
             const all = stations.flatMap(building => vehiclesOf(building.id, type));
@@ -6835,7 +7215,7 @@ const KNOWN_VEHICLES = new Map([
 
             try {
                 vehicleStatusText.textContent = 'Fahrzeugstatus wird abgeglichen …';
-                await loadVehicles(true);
+                await previewVehicles();
                 const plan = vehicleStatusPlan();
                 vehicleStatusList.textContent = plan.slice(0, 100)
                     .map(item =>
@@ -6895,6 +7275,7 @@ const KNOWN_VEHICLES = new Map([
                         break;
                     }
 
+                    planStep('vehicleStatus', item.buildingId, item.name + ' #' + item.id);
                     try {
                         const response = await fetch(
                             `/vehicles/${item.id}/set_fms/${item.target}`,
@@ -6913,10 +7294,12 @@ const KNOWN_VEHICLES = new Map([
                         success++;
                     } catch (error) {
                         errors++;
+                        planIssue('vehicleStatus', item.buildingId, item.name + ' #' + item.id, error.message);
                         log(`FEHLER Fahrzeugstatus · ${item.name} ` +
                             `(${item.id}): ${error.message}`);
                     }
 
+                    manualDone('vehicleStatus', success, errors);
                     vehicleStatusText.textContent =
                         `${success + errors}/${plan.length} · ` +
                         `${success} geändert · ${errors} Fehler`;
@@ -6950,11 +7333,17 @@ const KNOWN_VEHICLES = new Map([
         // =================================================
 
         const trailerPage = pages.get('trailers');
-        const trailerType = select([['', 'Anhänger-Typ wählen']]);
-        const towType = select([['', 'Zugfahrzeug-Typ wählen']]);
+        const trailerFields = new Map();
+        const trailerTable = el('table', 'aio-quick-table aio-trailer-table');
+        const trailerHead = el('thead');
+        const trailerHeading = el('tr');
+        trailerHeading.append(el('th', '', 'Anhänger'), el('th', '', 'Zugfahrzeug'));
+        trailerHead.append(trailerHeading);
+        const trailerBody = el('tbody');
+        trailerTable.append(trailerHead, trailerBody);
         const trailerPreview = button('Vorschau');
         const trailerRun = button('Anhänger zuweisen', 'primary');
-        const trailerStatus = el('p', '', 'Noch keine Prüfung.');
+        const trailerStatus = el('p', '', 'Noch keine Vorschau.');
         const trailerList = el('pre', 'aio-log');
         const trailerProgress = el('div', 'aio-preview-progress');
         const trailerFill = el('div', 'aio-preview-fill');
@@ -6996,51 +7385,59 @@ const KNOWN_VEHICLES = new Map([
                 rule.buildings.includes(Number(type))).map(([id]) => id);
         }
 
-        function refreshTowTypes(saved = '') {
-            const allowed = trailerRules.get(Number(trailerType.value))?.tows ?? [];
-            const choices = vehicleTypes.filter(([id]) => allowed.includes(id));
-            towType.replaceChildren(new Option('Zugfahrzeug-Typ wählen', ''),
-                ...choices.map(([id, name]) => new Option(name, String(id))));
-            if (choices.some(([id]) => String(id) === String(saved))) {
-                towType.value = String(saved);
-            } else if (choices.length === 1) {
-                towType.selectedIndex = 1;
-            }
-            towType.disabled = busy || !choices.length;
+        function trailerSelection() {
+            return [...trailerFields].filter(([, field]) => field.value !== '')
+                .map(([id, field]) => [id, Number(field.value)]);
         }
 
-        function refreshTrailerTypes(saved = '', tow = '') {
-            const allowed = trailersFor(buildingType.value);
-            trailerType.replaceChildren(new Option('Anhänger-Typ wählen', ''),
-                ...vehicleTypes.filter(([id]) => allowed.includes(id))
-                    .map(([id, name]) => new Option(name, String(id))));
-            if (allowed.includes(Number(saved))) trailerType.value = String(saved);
-            refreshTowTypes(tow);
-            clearTrailerPreview();
-        }
-        trailerType.addEventListener('change', () => {
-            refreshTowTypes();
+        function refreshTrailerTypes(saved = []) {
+            const previous = new Map(saved);
+            const names = new Map(vehicleTypes);
+            trailerFields.clear();
+            trailerBody.replaceChildren();
+            const types = trailersFor(buildingType.value).sort((a, b) =>
+                String(names.get(a) ?? a).localeCompare(String(names.get(b) ?? b), 'de'));
+            for (const id of types) {
+                const title = names.get(id) ?? 'Anhänger ' + id;
+                const choices = vehicleTypes.filter(([type]) => trailerRules.get(id).tows.includes(type));
+                const field = select([['', 'Unverändert'], ...choices]);
+                field.setAttribute('aria-label', 'Zugfahrzeug für ' + title);
+                if (choices.some(([type]) => type === previous.get(id))) {
+                    field.value = String(previous.get(id));
+                }
+                field.onchange = () => {
+                    clearTrailerPreview();
+                    trailerList.textContent = '';
+                    trailerStatus.textContent = 'Neue Vorschau erforderlich.';
+                };
+                trailerFields.set(id, field);
+                const line = el('tr');
+                const cell = el('td');
+                cell.append(field);
+                line.append(el('td', '', title), cell);
+                trailerBody.append(line);
+            }
             clearTrailerPreview();
             trailerList.textContent = '';
-            trailerStatus.textContent = 'Neue Vorschau erforderlich.';
-        });
+            trailerStatus.textContent = 'Noch keine Prüfung.';
+        }
         let trailerSnapshot = null;
 
         trailerRun.disabled = true;
         trailerProgress.append(trailerFill);
         trailerPage.append(
             panel('Anhänger zuweisen',
-                'Feste Zugfahrzeuge zuweisen. Korrekte Zuweisungen bleiben.'
-            ),
-            row(
-                field('Anhänger-Typ', trailerType),
-                field('Zugfahrzeug-Typ', towType)
-            ),
+                'Wähle neben jedem Anhänger das passende Zugfahrzeug. „Unverändert“ lässt die Zuordnung bestehen. Jedes Zugfahrzeug wird nur einmal vergeben.'),
+            trailerTable,
             row(trailerPreview, trailerRun),
             trailerStatus,
             trailerProgress,
             trailerList
         );
+
+        function trailerTaskCount(snapshot) {
+            return snapshot ? snapshot.result.plan.length + snapshot.result.missing : 0;
+        }
 
         function clearTrailerPreview() {
             trailerSnapshot = null;
@@ -7069,155 +7466,91 @@ const KNOWN_VEHICLES = new Map([
         }
 
         async function makeTrailerPlan() {
-            const trailerTypeId = Number(trailerType.value);
-            const towTypeId = Number(towType.value);
-
-            if (!trailerType.value || !towType.value ||
-                !trailerRules.get(trailerTypeId)?.tows.includes(towTypeId)) {
-                throw new Error('Anhänger und passendes Zugfahrzeug wählen.');
-            }
-
+            const pairs = new Map(trailerSelection());
+            if (!pairs.size) throw new Error('Mindestens ein Zugfahrzeug auswählen.');
             const stations = selectedToolBuildings();
-
-            if (!stations.length) {
-                throw new Error('Im Tab Gebäude erst Wachen auswählen.');
-            }
-
-            const tows = new Map();
-            const trailers = [];
-
+            if (!stations.length) throw new Error('Erst Wachen auswählen.');
+            const plan = [];
+            const blocked = [];
+            let correct = 0;
+            let checked = 0;
             for (const building of stations) {
-                if (!trailersFor(building.building_type).includes(trailerTypeId)) {
-                    throw new Error(
-                        `Anhänger-Typ ${trailerTypeId} passt nicht zu ` +
-                        `Wachentyp ${building.building_type}.`
-                    );
+                if (cancelled) throw new Error('Prüfung angehalten.');
+                const types = new Set(trailersFor(building.building_type));
+                for (const [type, tow] of pairs) {
+                    if (!types.has(type) || !trailerRules.get(type).tows.includes(tow)) {
+                        throw new Error('Ungültige Kombination für ' + buildingLabel(building.id));
+                    }
                 }
-
-                tows.set(Number(building.id),
-                    vehiclesOf(building.id, towTypeId)
-                        .map(vehicle => Number(vehicle.id))
-                        .sort((a, b) => a - b));
-                for (const vehicle of vehiclesOf(building.id, trailerTypeId)) {
-                    trailers.push({
-                        id: Number(vehicle.id),
-                        buildingId: Number(building.id),
-                        name: String(vehicle.caption ??
-                            vehicle.name ?? vehicle.id),
-                        station: String(building.caption ?? building.id)
-                    });
-                }
-            }
-
-            trailers.sort((a, b) => a.id - b.id);
-            const inspected = [];
-
-            for (const trailer of trailers) {
-                if (cancelled) {
-                    throw new Error('Prüfung angehalten.');
-                }
-
-                inspected.push({
-                    ...trailer,
-                    assignment: await trailerAssignment(trailer.id)
-                });
-                trailerStatus.textContent =
-                    `Anhänger geprüft: ${inspected.length}/${trailers.length}`;
-                await sleep(20);
-            }
-
-            const reserved = new Set();
-            const repair = [];
-
-            const otherTrailers = stations.flatMap(building =>
-                vehiclesAt(building.id)
-                    .filter(vehicle =>
-                        trailersFor(building.building_type).includes(vehicleType(vehicle)) &&
-                        vehicleType(vehicle) !== trailerTypeId)
-                    .map(vehicle => ({
-                        id: Number(vehicle.id),
-                        buildingId: Number(building.id)
-                    }))
-            );
-
-            for (let index = 0; index < otherTrailers.length; index++) {
-                if (cancelled) {
-                    throw new Error('Prüfung angehalten.');
-                }
-
-                const other = otherTrailers[index];
-
-                try {
-                    const assignment = await trailerAssignment(other.id);
-
-                    if (!assignment.random && assignment.towId &&
-                        (tows.get(other.buildingId) ?? [])
-                            .includes(assignment.towId)) {
+                const fleet = vehiclesAt(building.id);
+                if (!fleet.some(v => pairs.has(vehicleType(v)))) continue;
+                const trailers = fleet.filter(v => types.has(vehicleType(v)))
+                    .sort((a, b) => Number(a.id) - Number(b.id));
+                const byId = new Map(fleet.map(v => [Number(v.id), vehicleType(v)]));
+                const reserved = new Set();
+                const selected = [];
+                // Eine gemeinsame Prüfung je Wache, auch für nicht bearbeitete Anhänger.
+                for (const vehicle of trailers) {
+                    if (cancelled) throw new Error('Prüfung angehalten.');
+                    const id = Number(vehicle.id);
+                    const assignment = await trailerAssignment(id);
+                    if (pairs.has(vehicleType(vehicle))) {
+                        selected.push({ vehicle, assignment, towType: pairs.get(vehicleType(vehicle)) });
+                    } else if (!assignment.random && assignment.towId) {
                         reserved.add(assignment.towId);
                     }
-                } catch (error) {
-                    throw new Error(
-                        `Andere Anhänger-Zuweisung ${other.id} ` +
-                        `nicht prüfbar: ${error.message}`
-                    );
+                    trailerStatus.textContent = fmt(++checked) + ' Anhänger geprüft';
+                    await sleep(20);
                 }
-
-                trailerStatus.textContent =
-                    `Weitere Anhänger geprüft: ` +
-                    `${index + 1}/${otherTrailers.length}`;
-                await sleep(20);
-            }
-
-            for (const item of inspected) {
-                const candidates = tows.get(item.buildingId) ?? [];
-                const current = item.assignment.towId;
-
-                if (!item.assignment.random && current &&
-                    candidates.includes(current) && !reserved.has(current)) {
-                    reserved.add(current);
-                } else {
-                    repair.push(item);
+                const repair = [];
+                for (const item of selected) {
+                    const { towId, random } = item.assignment;
+                    if (!random && towId && byId.get(towId) === item.towType && !reserved.has(towId)) {
+                        reserved.add(towId);
+                        correct++;
+                    } else {
+                        repair.push(item);
+                    }
+                }
+                // Noch belegte Zugfahrzeuge bleiben bis zur nächsten Vorschau gesperrt.
+                for (const { assignment } of repair) {
+                    if (!assignment.random && assignment.towId) reserved.add(assignment.towId);
+                }
+                for (const item of repair) {
+                    item.candidates = item.assignment.allowedTowIds
+                        .filter(id => byId.get(id) === item.towType && !reserved.has(id))
+                        .sort((a, b) => a - b);
+                }
+                // Bei überlappenden Listen kann eine bestehende Planung auf einen freien Platz ausweichen.
+                const owners = new Map();
+                function assign(item, visited) {
+                    for (const id of item.candidates) {
+                        if (visited.has(id)) continue;
+                        visited.add(id);
+                        if (!owners.has(id) || assign(owners.get(id), visited)) {
+                            owners.set(id, item);
+                            item.towId = id;
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                for (const item of repair) assign(item, new Set());
+                for (const { vehicle, assignment, towId } of repair) {
+                    const entry = { id: Number(vehicle.id), buildingId: Number(building.id),
+                        name: String(vehicle.caption ?? vehicle.name ?? vehicle.id),
+                        station: String(building.caption ?? building.id) };
+                    if (!towId) blocked.push(entry);
+                    else plan.push({ ...entry, towId, previousTowId: assignment.towId,
+                        wasRandom: assignment.random });
                 }
             }
-
-            const plan = [];
-            let missing = 0;
-
-            for (const item of repair) {
-                const candidate = (tows.get(item.buildingId) ?? [])
-                    .find(id => !reserved.has(id) &&
-                        item.assignment.allowedTowIds.includes(id));
-
-                if (!candidate) {
-                    missing++;
-                    continue;
-                }
-
-                reserved.add(candidate);
-                plan.push({
-                    id: item.id,
-                    buildingId: item.buildingId,
-                    name: item.name,
-                    station: item.station,
-                    towId: candidate,
-                    previousTowId: item.assignment.towId,
-                    wasRandom: item.assignment.random
-                });
-            }
-
-            return {
-                plan,
-                correct: inspected.length - repair.length,
-                missing,
-                trailerTypeId,
-                towTypeId
-            };
+            return { plan, correct, blocked, missing: blocked.length };
         }
 
         function trailerSignature(result) {
             return JSON.stringify({
-                trailerType: trailerType.value,
-                towType: towType.value,
+                pairs: trailerSelection(),
                 buildings: [...selectedBuildings].sort((a, b) => a - b),
                 result
             });
@@ -7233,27 +7566,23 @@ const KNOWN_VEHICLES = new Map([
             setBusy(true, true);
 
             try {
-                await loadVehicles(true);
+                await previewVehicles();
                 const result = await makeTrailerPlan();
-                trailerList.textContent = result.plan.slice(0, 100)
-                    .map(item =>
-                        `${item.id}: ${item.name} · ${item.station} → ` +
-                        `Zugfahrzeug ${item.towId}`
-                    ).join('\n');
-
-                if (result.plan.length > 100) {
-                    trailerList.textContent +=
-                        `\n… und ${result.plan.length - 100} weitere`;
-                }
+                const lines = [
+                    ...result.blocked.map(item => item.station + ' · ' + item.name +
+                        ' (' + item.id + '): kein freies Zugfahrzeug'),
+                    ...result.plan.map(item => item.station + ' · ' + item.name +
+                        ' (' + item.id + ') → Zugfahrzeug ' + item.towId)
+                ];
+                trailerList.textContent = lines.slice(0, 100).join('\n') +
+                    (lines.length > 100 ? '\n… und ' + (lines.length - 100) + ' weitere' : '');
 
                 trailerStatus.textContent =
                     `${result.plan.length} zuweisen · ` +
                     `${result.correct} bereits richtig · ` +
                     `${result.missing} ohne freies Zugfahrzeug`;
 
-                if (result.plan.length) {
-                    trailerSnapshot = trailerSignature(result);
-                }
+                trailerSnapshot = trailerSignature(result);
             } catch (error) {
                 moduleError('Anhänger zuweisen', 'Vorschau', error,
                     trailerStatus);
@@ -7275,18 +7604,25 @@ const KNOWN_VEHICLES = new Map([
             setBusy(true, true);
             trailerFill.style.width = '0%';
             let success = 0;
-            let errors = 0;
+            let errors = result.missing;
+            const total = result.plan.length + result.missing;
 
             try {
                 if (trailerSignature(result) !== snapshot) {
-                    throw new Error('Auswahl geändert – neue Prüfung starten.');
+                    throw new Error('Die Auswahl hat sich geändert. Erstelle eine neue Vorschau.');
                 }
 
+                for (const item of result.blocked) {
+                    planIssue('trailer', item.buildingId, item.name + ' #' + item.id, 'Kein freies Zugfahrzeug');
+                    log('FEHLER Anhänger · ' + item.station + ' · ' + item.name +
+                        ' (' + item.id + '): kein freies Zugfahrzeug.');
+                }
                 for (const item of result.plan) {
                     if (cancelled) {
                         break;
                     }
 
+                    planStep('trailer', item.buildingId, item.name + ' #' + item.id);
                     try {
                     const current = await trailerAssignment(item.id);
                     if (!current.allowedTowIds.includes(item.towId)) {
@@ -7298,6 +7634,7 @@ const KNOWN_VEHICLES = new Map([
                             throw new Error('Zuweisung seit Prüfung geändert.');
                         }
 
+                        if (cancelled) break;
                         const token = csrf();
 
                         if (!token) {
@@ -7324,25 +7661,29 @@ const KNOWN_VEHICLES = new Map([
                         if (!response.ok) {
                             throw new Error(`Zuweisen HTTP ${response.status}`);
                         }
-
+                        await confirmChange(() => trailerAssignment(item.id),
+                            value => !value.random && value.towId === item.towId,
+                            'Zugfahrzeug für ' + item.name);
                         success++;
                     } catch (error) {
                         errors++;
+                        planIssue('trailer', item.buildingId, item.name + ' #' + item.id, error.message);
                         log(`FEHLER Anhänger zuweisen · ${item.name} ` +
                             `(${item.id}): ${error.message}`);
                     }
 
+                    manualDone('trailer', success, errors);
                     trailerStatus.textContent =
-                        `${success + errors}/${result.plan.length} · ` +
+                        `${success + errors}/${total} · ` +
                         `${success} zugewiesen · ${errors} Fehler`;
                     trailerFill.style.width =
-                        `${Math.round((success + errors) / result.plan.length * 100)}%`;
+                        `${Math.round((success + errors) / total * 100)}%`;
                     await sleep(ACTION_DELAY);
                 }
 
-                trailerStatus.textContent += cancelled
-                    ? ' · angehalten'
-                    : ' · abgeschlossen';
+                trailerStatus.textContent = success + '/' + total + ' zugewiesen · ' +
+                    errors + ' Fehler · ' + result.missing + ' ohne freies Zugfahrzeug' +
+                    (cancelled ? ' · angehalten' : '');
                 finishModule('Anhänger zuweisen', success, errors, cancelled);
             } catch (error) {
                 moduleError('Anhänger zuweisen', 'Ablauf', error,
@@ -7369,38 +7710,38 @@ const KNOWN_VEHICLES = new Map([
         ]);
         const recruitMode = select([
             ['untrained', 'Ohne Ausbildung'],
-            ['trained', 'Mit Ausbildung (BePo)'],
-            ['mixed', 'Mehrere Zielzahlen (BePo)']
+            ['mixed', 'Mit Ausbildung']
         ]);
-        const recruitEducation = select([
-            ['zugfuehrer', 'Zugführer (leBefKw)'],
-            ['hundertschaftsfuehrer', 'Hundertschaftsführer (FüKw)'],
+        // Schlüssel, Feldbeschriftung und abweichende Namen in der Personalliste.
+        const recruitCourses = [
+            ['zugfuehrer', 'Zugführer (leBefKw)', 'Zugführer'],
+            ['hundertschaftsfuehrer', 'Hundertschaftsführer (FüKw)', 'Hundertschaftsführer'],
             ['wasserwerfer', 'Wasserwerfer'],
             ['sek', 'SEK'],
             ['mek', 'MEK'],
-            ['hundefuehrer', 'Hundeführer']
-        ]);
+            ['hundefuehrer', 'Hundeführer', 'Hundeführer (Schutzhund)'],
+            ['lautsprecheroperator', 'Lautsprecheroperator (LauKw)', 'Lautsprecheroperator'],
+            ['reiterstaffel', 'Reiterstaffel']
+        ];
         const recruitTarget = input('number', '110');
         const recruitGoals = new Map([
-            ...[...recruitEducation.options].map(option =>
-                [option.value, { label: option.textContent, node: input('number', '0') }]),
+            ...recruitCourses.map(([key, label]) => [key, { label, node: input('number', '0') }]),
             ['untrained', { label: 'Ohne Ausbildung', node: input('number', '0') }]
         ]);
         const recruitGoalControls = Object.fromEntries([...recruitGoals]
             .map(([key, goal]) => ['recruitGoal_' + key, goal.node]));
-        const recruitGoalRows = row(...[recruitGoals.get('untrained'),
-            ...[...recruitEducation.options].map(option => recruitGoals.get(option.value))]
-            .map(goal => field(goal.label, goal.node)));
+        const recruitGoalRows = row(...['untrained', ...recruitCourses.map(([key]) => key)]
+            .map(key => field(recruitGoals.get(key).label, recruitGoals.get(key).node)));
         const recruitGoalNote = el('p', 'aio-muted',
-            'Soll je Zielwache. Leer oder 0 lässt die Gruppe unverändert. ' +
-            'Vorhandenes Personal zählt je Gruppe. Die Mindestbestände gelten gemeinsam.');
+            'Trage je Ausbildung die gewünschte Gesamtzahl pro Wache ein. ' +
+            'Vorhandenes Personal zählt mit. Lass das Feld leer oder auf 0, wenn du für diese Gruppe niemanden verschieben möchtest.');
         function syncRecruitFields() {
             const bepo = recruitType.value === '11';
             if (!bepo) recruitMode.value = 'untrained';
             const mixed = bepo && recruitMode.value === 'mixed';
             recruitMode.disabled = busy || !bepo;
-            recruitEducation.disabled = busy || recruitMode.value !== 'trained';
-            recruitEducation.closest('label').hidden = mixed;
+            recruitMode.closest('label').hidden = !bepo;
+            recruitBepoReserve.closest('label').hidden = !bepo;
             recruitTarget.closest('label').hidden = mixed;
             recruitGoalRows.hidden = recruitGoalNote.hidden = !mixed;
         }
@@ -7411,72 +7752,162 @@ const KNOWN_VEHICLES = new Map([
             ['selected', 'Nur ausgewählte Ziel-Leitstellen'],
             ['custom', 'Eigene Quell-Leitstellen']
         ]);
-        const recruitSourceCenters = el('div', 'aio-source-grid');
-        const sourceSearch = input('search', 'Quell-Leitstellen suchen …');
-        const sourceAll = button('Alle Treffer auswählen');
-        const sourceNone = button('Treffer abwählen');
-        const sourceCount = el('p', 'aio-muted');
-        const sourcePanel = el('section', 'aio-source-panel');
-        sourcePanel.append(panel('Eigene Quell-Leitstellen', 'Mehrfachauswahl unabhängig von den Ziel-Leitstellen.'), sourceSearch, row(sourceAll, sourceNone), sourceCount, recruitSourceCenters);
-        sourcePanel.hidden = true;
-        const sourceSelectionKey = `nilspe.allinone.sourceCenters.${account}`;
-        const storedSourceCenters = await GM.getValue(sourceSelectionKey, []);
-        const sourceCenterIds = new Set(Array.isArray(storedSourceCenters) ? storedSourceCenters.map(Number) : []);
-        function matchingSourceCenters() {
-            const query = sourceSearch.value.trim().toLocaleLowerCase('de');
-            return centers.filter(center => !query ||
-                String(center.caption ?? '').toLocaleLowerCase('de').includes(query) ||
-                String(center.id).includes(query))
-                .sort((a,b) => String(a.caption ?? '').localeCompare(String(b.caption ?? ''), 'de'));
+        const sourceCenterIds = new Set();
+        const excludedCenterIds = new Set();
+        const excludedStationIds = new Set();
+        const sortedSourceIds = ids => [...ids].sort((a, b) => a - b);
+        function restoreSourceIds(ids, values) {
+            ids.clear();
+            const list = Array.isArray(values) ? values : String(values ?? '').split(/[\s,;]+/);
+            for (const id of list.map(Number)) if (Number.isSafeInteger(id) && id > 0) ids.add(id);
         }
-        function updateSourceCount() {
-            sourceCount.textContent = `${centers.filter(c => sourceCenterIds.has(Number(c.id))).length} Leitstellen ausgewählt · ${matchingSourceCenters().length} Treffer`;
+
+        function sourcePicker(title, columns, selected, exclude = false) {
+            const panel = el(exclude ? 'details' : 'section', 'aio-source-panel');
+            const heading = el(exclude ? 'summary' : 'strong');
+            const search = input('search', 'Name oder ID suchen …');
+            search.setAttribute('aria-label', title + ' durchsuchen');
+            const all = button(exclude ? 'Alle Treffer ausschließen' : 'Alle Treffer auswählen');
+            const none = button(exclude ? 'Treffer freigeben' : 'Treffer abwählen');
+            const only = input('checkbox');
+            const filter = el('label', 'aio-inline');
+            filter.append(only, el('span', '', exclude ? 'Nur ausgeschlossene' : 'Nur ausgewählte'));
+            const count = el('span', 'aio-muted');
+            const scroll = el('div', 'aio-list aio-quick-scroll');
+            const table = el('table', 'aio-quick-table aio-center-table');
+            table.setAttribute('aria-label', title);
+            const head = el('thead');
+            const line = el('tr');
+            for (const label of [exclude ? 'Ausschluss' : 'Auswahl', ...columns]) {
+                line.append(el('th', '', label));
+            }
+            head.append(line);
+            const body = el('tbody');
+            table.append(head, body);
+            scroll.append(table);
+            const pager = row();
+            panel.append(heading, row(search, filter), row(all, none, count), scroll, pager);
+            let page = 0;
+            let records = [];
+            function matches() {
+                const query = search.value.trim().toLocaleLowerCase('de');
+                return records.filter(item => (!only.checked || selected.has(item.id)) &&
+                    (!query || item.cells.some(value => String(value).toLocaleLowerCase('de').includes(query))));
+            }
+            function change(items, checked) {
+                if (busy || orchestrating) return;
+                for (const item of items) {
+                    if (checked) selected.add(item.id);
+                    else selected.delete(item.id);
+                }
+                clearRecruitPreview();
+                saveCurrentSettings();
+                drawSourceCenters();
+            }
+            function draw() {
+                const total = records.filter(item => selected.has(item.id)).length;
+                heading.textContent = title + ' (' + fmt(total) + ')';
+                if (panel.hidden || (exclude && !panel.open)) return;
+                const filtered = matches();
+                count.textContent = fmt(filtered.length) + ' Treffer';
+                page = Math.min(page, Math.max(0, Math.ceil(filtered.length / PAGE_SIZE) - 1));
+                const fragment = document.createDocumentFragment();
+                for (const item of filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)) {
+                    const tr = el('tr');
+                    const cell = el('td');
+                    const box = input('checkbox');
+                    box.checked = selected.has(item.id);
+                    box.disabled = busy;
+                    box.setAttribute('aria-label', title + ' · ' + item.cells.join(' · '));
+                    box.onchange = () => change([item], box.checked);
+                    cell.append(box);
+                    tr.append(cell);
+                    for (const value of item.cells) tr.append(el('td', '', String(value)));
+                    tr.onclick = event => {
+                        if (event.target !== box && !box.disabled && !busy && !orchestrating) box.click();
+                    };
+                    tr.classList.toggle('aio-source-selected', box.checked);
+                    fragment.append(tr);
+                }
+                if (!filtered.length) {
+                    const tr = el('tr');
+                    const td = el('td', '', 'Keine Treffer');
+                    td.colSpan = columns.length + 1;
+                    tr.append(td);
+                    fragment.append(tr);
+                }
+                body.replaceChildren(fragment);
+                pager.hidden = filtered.length <= PAGE_SIZE;
+                if (!pager.hidden) paginate(pager, page, filtered.length, index => {
+                    page = index;
+                    scroll.scrollTop = 0;
+                    draw();
+                });
+            }
+            function reset() {
+                page = 0;
+                scroll.scrollTop = 0;
+                draw();
+            }
+            search.oninput = only.onchange = reset;
+            all.onclick = () => change(matches(), true);
+            none.onclick = () => change(matches(), false);
+            if (exclude) panel.ontoggle = draw;
+            // Die Suche verändert den Plan nicht. Auswahländerungen werden in change gespeichert.
+            for (const event of ['input', 'change']) {
+                panel.addEventListener(event, e => e.stopPropagation());
+            }
+            return { panel, update(items) { records = items; draw(); },
+                reset() { search.value = ''; only.checked = false; page = 0; scroll.scrollTop = 0; } };
         }
-        function persistSourceCenters() {
-            GM.setValue(sourceSelectionKey, [...sourceCenterIds]).catch(error => log(String(error)));
-            clearRecruitPreview();
-            updateSourceCount();
-            saveCurrentSettings();
+        const includeCenters = sourcePicker('Quell-Leitstellen auswählen',
+            ['Leitstelle', 'ID', 'Quellwachen'], sourceCenterIds);
+        const excludeCenters = sourcePicker('Leitstellen ausschließen',
+            ['Leitstelle', 'ID', 'Quellwachen'], excludedCenterIds, true);
+        const excludeStations = sourcePicker('Einzelne Quellwachen ausschließen',
+            ['Wache', 'ID', 'Typ', 'Leitstelle', 'Personal'], excludedStationIds, true);
+        const sourceHint = el('p', 'aio-muted');
+        function sourceCandidates(type, targets) {
+            return buildings.filter(item => (Number(item.building_type) === 6 ||
+                (type === 11 && Number(item.building_type) === 11)) &&
+                !targets.has(Number(item.id)));
+        }
+        function inSourceScope(item, scope, custom) {
+            return scope === 'all' || (scope === 'selected' ? selectedCenters : custom).has(centerId(item));
         }
         function drawSourceCenters() {
-            recruitSourceCenters.replaceChildren();
-            const fragment = document.createDocumentFragment();
-            for (const center of matchingSourceCenters()) {
-                const box = input('checkbox');
-                const id = Number(center.id);
-                box.checked = sourceCenterIds.has(id);
-                box.disabled = busy;
-                box.onchange = () => {
-                    if (box.checked) sourceCenterIds.add(id); else sourceCenterIds.delete(id);
-                    persistSourceCenters();
-                };
-                const label = el('label', 'aio-source-item');
-                const name = el('span', '', center.caption ?? String(id));
-                name.title = `${center.caption ?? ''} (${id})`;
-                label.append(box, name);
-                fragment.append(label);
+            const scope = recruitSourceScope.value;
+            includeCenters.panel.hidden = scope !== 'custom';
+            const candidates = sourceCandidates(Number(recruitType.value), selectedBuildings);
+            const counts = new Map();
+            for (const item of candidates) counts.set(centerId(item), (counts.get(centerId(item)) ?? 0) + 1);
+            const rows = centers.map(center => ({
+                id: Number(center.id),
+                cells: [center.caption ?? 'Leitstelle', center.id, counts.get(Number(center.id)) ?? 0]
+            }));
+            includeCenters.update(rows);
+            excludeCenters.update(rows);
+            const stations = [];
+            let available = 0;
+            for (const item of candidates) {
+                const id = Number(item.id);
+                const center = centerId(item);
+                const included = inSourceScope(item, scope, sourceCenterIds) && !excludedCenterIds.has(center);
+                if (included && !excludedStationIds.has(id)) available++;
+                if (!included && !excludedStationIds.has(id)) continue;
+                stations.push({ id, cells: [item.caption ?? 'Wache', id,
+                    Number(item.building_type) === 11 ? 'BePo' : 'Polizei',
+                    buildingById.get(center)?.caption ?? 'Ohne Leitstelle', item.personal_count ?? '–'] });
             }
-            recruitSourceCenters.append(fragment);
-            sourcePanel.hidden = recruitSourceScope.value !== 'custom';
-            updateSourceCount();
+            excludeStations.update(stations);
+            sourceHint.textContent = ({
+                all: 'Auch Wachen ohne Leitstelle können Personal abgeben.',
+                selected: 'Als Quellen gelten die gleichen Leitstellen wie für die Zielwachen.',
+                custom: 'Wähle unten aus, welche Leitstellen Personal abgeben dürfen.'
+            })[scope] + ' Zielwachen und ausgeschlossene Wachen geben kein Personal ab. ' +
+                fmt(available) + ' mögliche Quellwachen. Das Mindestpersonal wird beim Verschieben geprüft.';
         }
-        sourceSearch.oninput = drawSourceCenters;
-        sourceAll.onclick = () => {
-            if (busy || orchestrating) return;
-            for (const center of matchingSourceCenters()) sourceCenterIds.add(Number(center.id));
-            persistSourceCenters();
-            drawSourceCenters();
-        };
-        sourceNone.onclick = () => {
-            if (busy || orchestrating) return;
-            for (const center of matchingSourceCenters()) sourceCenterIds.delete(Number(center.id));
-            persistSourceCenters();
-            drawSourceCenters();
-        };
         recruitSourceScope.addEventListener('change', drawSourceCenters);
-        const recruitExcludeSources = input(
-            'text', 'Quellwachen-IDs, mit Komma getrennt'
-        );
         const recruitEnabled = input('checkbox');
         recruitEnabled.checked = false;
         const recruitStatus = el('p', '',
@@ -7509,45 +7940,32 @@ const KNOWN_VEHICLES = new Map([
         recruitTarget.value = '36';
         recruitPoliceReserve.value = '36';
         recruitBepoReserve.value = '244';
-        recruitEducation.disabled = true;
+
         recruitersPage.append(
             panel('Personal auf Polizei- oder BePo-Wachen verschieben',
-                'Ausgewählte Wachen werden bis zur Zielzahl aufgefüllt. ' +
-                'Quellen sind Polizei- und BePo-Wachen; deren Reserve ' +
-                'wird vor jeder Übernahme live geprüft. ' +
-                'Nur Wachen unterhalb der Zielzahl werden eingeplant.'
+                'Jede ausgewählte Wache erhält nur das fehlende Personal. Zielwachen geben niemanden ab. Das Mindestpersonal bleibt an der Quellwache.'
             ),
             row(
                 field('Zielwachen', recruitType),
                 field('Personalart', recruitMode),
-                field('Ausbildung', recruitEducation),
+
                 field('Zielzahl', recruitTarget)
             ),
             recruitGoalNote, recruitGoalRows,
             row(
                 field('Mindestpersonal Polizei', recruitPoliceReserve),
                 field('Mindestpersonal BePo', recruitBepoReserve),
-                field('Quell-Leitstellen', recruitSourceScope),
-                field('Quellwachen ausschließen', recruitExcludeSources)
+                field('Quell-Leitstellen', recruitSourceScope)
             ),
-            sourcePanel,
+            sourceHint, includeCenters.panel, excludeCenters.panel, excludeStations.panel,
             row(recruitPreview, recruitRun, recruitAdd),
             recruitStatus,
             recruitList
         );
 
-        const recruitEducationAliases = new Map([
-            ['zugfuehrer', ['Zugführer', 'Zugführer (leBefKw)']],
-            ['hundertschaftsfuehrer', [
-                'Hundertschaftsführer', 'Hundertschaftsführer (FüKw)'
-            ]],
-            ['wasserwerfer', ['Wasserwerfer']],
-            ['sek', ['SEK']],
-            ['mek', ['MEK']],
-            ['hundefuehrer', [
-                'Hundeführer', 'Hundeführer (Schutzhund)'
-            ]]
-        ]);
+        const recruitEducationAliases = new Map(
+            recruitCourses.map(([key, ...names]) => [key, names])
+        );
 
         function normalizeEducation(value) {
             return String(value ?? '')
@@ -7566,9 +7984,9 @@ const KNOWN_VEHICLES = new Map([
         function recruitConfig() {
             const type = Number(recruitType.value);
             const mode = recruitMode.value;
-            const target = Number(recruitTarget.value);
+            const target = mode === 'mixed' ? 0 : Number(recruitTarget.value);
             const policeReserve = Number(recruitPoliceReserve.value);
-            const bepoReserve = Number(recruitBepoReserve.value);
+            const bepoReserve = type === 11 ? Number(recruitBepoReserve.value) : 0;
 
             const goals = [];
             if (mode === 'mixed') {
@@ -7597,22 +8015,14 @@ const KNOWN_VEHICLES = new Map([
             if (recruitSourceScope.value === 'custom' && !centers.some(c => sourceCenterIds.has(Number(c.id)))) throw new Error('Mindestens eine gültige Quell-Leitstelle auswählen.');
             return {
                 type, mode, target, goals, policeReserve, bepoReserve,
-                sourceCenters: [...sourceCenterIds].sort((a,b) => a-b),
-                education: recruitEducation.value,
+                sourceCenters: sortedSourceIds(sourceCenterIds),
+                excludedCenters: sortedSourceIds(excludedCenterIds),
                 sourceScope: recruitSourceScope.value,
-                excludedSources: recruitExcludeSources.value
-                    .split(/[\s,;]+/)
-                    .filter(Boolean)
-                    .map(Number)
-                    .filter(Number.isSafeInteger)
-                    .sort((a, b) => a - b)
+                excludedSources: sortedSourceIds(excludedStationIds)
             };
         }
 
-        function recruitTable(doc, id) {
-            return doc.getElementById(`personal_table_${id}`) ??
-                doc.querySelector('table');
-        }
+
 
         async function recruitPersonnelDoc(id) {
             return fetchPage(`/buildings/${id}/schooling_personal_select`);
@@ -7644,18 +8054,19 @@ const KNOWN_VEHICLES = new Map([
             for (const row of table.querySelectorAll('tbody tr')) {
                 const cells = row.querySelectorAll('td');
                 const person = cells[0]?.querySelector('input[value]');
-                if (!person || !cells[3] || !/^\d+$/.test(person.value) ||
-                    seen.has(person.value)) continue;
+                if (cells.length < 4) continue;
+                if (!person || !/^\d+$/.test(person.value)) {
+                    throw new Error(`Wache ${id}: Personaleintrag nicht eindeutig lesbar.`);
+                }
+                if (seen.has(person.value)) continue;
                 seen.add(person.value);
                 const key = aliases.get(normalizeEducation(cells[2].textContent));
                 if (key && (!source || !person.disabled) && !normalizeEducation(cells[3].textContent)) {
                     ids.get(key).push(person.value);
                 }
             }
-            if (!seen.size && table.querySelector('tbody tr td:nth-child(4)')) {
-                throw new Error(`Wache ${id}: Personalliste nicht lesbar.`);
-            }
-            return { ids, total: seen.size };
+
+            return { ids, total: seen.size, seen };
         }
 
         async function adoptPersonnel(targetId, chosen) {
@@ -7671,11 +8082,24 @@ const KNOWN_VEHICLES = new Map([
             if (response.status >= 400) throw new Error('Übernahme HTTP ' + response.status);
         }
 
-        async function fillRecruitGroups(target, goals, sources, pools, used) {
+        async function fillRecruitGroups(target, config, sources, pools, used, totals) {
+            const mixed = config.mode === 'mixed';
+            const goals = mixed ? config.goals :
+                [{ key: 'untrained', label: 'Ohne Ausbildung', target: config.target }];
             const before = await recruitGroups(target.id, goals);
-            const needed = missingGoals(goals, before);
-            if (!needed.length || cancelled) return { confirmed: 0, missing: [], uncertain: 0 };
+            // Ohne Ausbildung gilt die Gesamtstärke, im BePo-Mix die Stärke jeder Gruppe.
+            const deficits = state => mixed ? missingGoals(goals, state) :
+                state.total < config.target ? [{ ...goals[0], target: config.target - state.total }] : [];
+            const needed = deficits(before);
+            const expected = needed.reduce((sum, goal) => sum + goal.target, 0);
+            if (cancelled) return;
+            totals.expected += expected;
+            if (!expected) {
+                log(buildingLabel(target.id) + ': Ziel bereits erreicht.');
+                return;
+            }
             const chosen = [];
+            const requested = new Map();
             // Fachkräfte zuerst. Alle Gruppen teilen dieselbe Reserve der Quellwache.
             for (const goal of needed) {
                 let left = goal.target;
@@ -7691,6 +8115,7 @@ const KNOWN_VEHICLES = new Map([
                             await sleep(ACTION_DELAY);
                         } catch (error) {
                             source.available = 0;
+                            planIssue('recruit', source.id, 'Quelle für ' + buildingLabel(target.id), error.message);
                             log('FEHLER Quelle ' + buildingLabel(source.id) + ': ' + error.message);
                             continue;
                         }
@@ -7698,63 +8123,56 @@ const KNOWN_VEHICLES = new Map([
                     const group = pools.get(source.id).get(goal.key);
                     while (left && source.available && group.length) {
                         const id = group.pop();
-                        if (used.has(id)) continue;
+                        if (used.has(id) || before.seen.has(id)) continue;
                         used.add(id);
+                        requested.set(id, goal.key);
                         chosen.push(id);
                         source.available--;
                         left--;
                     }
                 }
             }
-            if (cancelled) return { confirmed: 0, missing: [], uncertain: 0 };
-            if (!chosen.length) throw new Error('Kein passendes Personal verfügbar. Fehlt: ' +
-                describeGoals(needed));
-            // Bei unklarem POST-Ergebnis dieselben IDs nicht an weitere Wachen schicken.
-            await adoptPersonnel(target.id, chosen);
-            let after, arrived;
-            for (const delay of CONFIRM_DELAYS) {
-                if (delay) await sleep(delay);
-                after = await recruitGroups(target.id, goals);
-                arrived = new Set([...after.ids.values()].flat());
-                if (chosen.every(id => arrived.has(id))) break;
-            }
-            const missing = missingGoals(goals, after);
-            const confirmed = chosen.filter(id => arrived.has(id)).length;
-            log(buildingLabel(target.id) + ': ' + confirmed + '/' + chosen.length +
-                ' Übernahmen bestätigt.');
-            return { confirmed, missing, uncertain: chosen.length - confirmed };
-        }
-
-        function recruitEligible(doc, id, config) {
-            const table = recruitTable(doc, id);
-
-            if (!table) {
-                throw new Error(`Wache ${id}: Personalliste fehlt.`);
-            }
-
-            const aliases = config.mode === 'trained'
-                ? (recruitEducationAliases.get(config.education) ?? [])
-                    .map(normalizeEducation)
-                : [''];
-            const accepted = new Set(aliases);
-            const ids = [];
-
-            for (const row of table.querySelectorAll('tbody tr')) {
-                const cells = row.querySelectorAll('td');
-                const inputNode = cells[0]?.querySelector('input[value]');
-                const education = normalizeEducation(cells[2]?.textContent);
-                const currentCourse = normalizeEducation(cells[3]?.textContent);
-
-                if (inputNode?.value && cells[2] && cells[3] &&
-                    !currentCourse && accepted.has(education)) {
-                    ids.push(inputNode.value);
+            if (cancelled) return;
+            let after = before;
+            let confirmed = 0;
+            if (chosen.length) {
+                // Keine Wiederholung des POST bei unklarem Ergebnis.
+                try {
+                    planStep('recruit', target.id, chosen.length + ' Personen übernehmen und prüfen');
+                    await adoptPersonnel(target.id, chosen);
+                } catch (error) {
+                    log(buildingLabel(target.id) + ': Übernahme nicht quittiert · ' + error.message);
                 }
+                let readError;
+                for (const delay of CONFIRM_DELAYS) {
+                    if (delay) await sleep(delay);
+                    try {
+                        after = await recruitGroups(target.id, goals);
+                        const arrived = new Map();
+                        for (const [key, ids] of after.ids) {
+                            for (const id of ids) arrived.set(id, key);
+                        }
+                        confirmed = chosen.filter(id => arrived.get(id) === requested.get(id)).length;
+                        readError = null;
+                        if (confirmed === chosen.length && after.total - before.total === confirmed) break;
+                    } catch (error) {
+                        readError = error;
+                    }
+                }
+                if (readError) throw new Error('Soll ' + expected +
+                    ' · Ist nicht prüfbar · ' + readError.message);
             }
-
-            return {
-                ids,
-                total: table.querySelectorAll('tbody tr').length
-            };
+            totals.confirmed += confirmed;
+            const missing = deficits(after);
+            const delta = after.total - before.total;
+            const summary = confirmed + '/' + expected + ' Übernahmen bestätigt';
+            if (confirmed !== expected || delta !== expected || missing.length) {
+                throw new Error([summary,
+                    missing.length ? 'Fehlt: ' + describeGoals(missing) : '',
+                    delta !== confirmed ? 'Bestandsänderung: ' + delta : ''
+                ].filter(Boolean).join(' · '));
+            }
+            log(buildingLabel(target.id) + ': ' + summary);
         }
 
         function recruitTargets(config) {
@@ -7766,7 +8184,7 @@ const KNOWN_VEHICLES = new Map([
                 throw new Error(
                     `${recruitType.selectedOptions[0]?.textContent ??
                         'Zielwachen'} eingestellt, aber keine passende ` +
-                    'Wache im Tab Gebäude ausgewählt.'
+                    'Wache unter „Einstellungen“ ausgewählt.'
                 );
             }
 
@@ -7802,6 +8220,7 @@ const KNOWN_VEHICLES = new Map([
             const selectedTargets = recruitTargets(config);
             if (config.mode === 'mixed') {
                 const targets = [];
+                const needs = new Map();
                 const lines = [];
                 let checked = 0;
                 const signature = recruitSignature(config, selectedTargets);
@@ -7811,6 +8230,7 @@ const KNOWN_VEHICLES = new Map([
                     const needed = missingGoals(config.goals, counts);
                     if (needed.length) {
                         targets.push(station);
+                        needs.set(station.id, needed);
                         if (lines.length < 100) lines.push(buildingLabel(station.id) +
                             ' · fehlt: ' + describeGoals(needed));
                     }
@@ -7820,18 +8240,16 @@ const KNOWN_VEHICLES = new Map([
                 recruitList.textContent = 'Soll je Wache: ' + describeGoals(config.goals) +
                     '\n' + lines.join('\n') + (targets.length > 100 ? '\n…' : '');
                 recruitStatus.textContent = targets.length + ' Zielwachen offen';
-                return { config, targets, signature,
+                return { config, targets, needs, signature,
                     alreadyComplete: selectedTargets.length - targets.length,
                     selectedTargetIds: selectedTargets.map(station => Number(station.id)) };
             }
-            const targets = config.mode === 'untrained'
-                ? selectedTargets.filter(item => {
+            const targets = selectedTargets.filter(item => {
                     const current = item.personal_count;
                     return current == null ||
                         !Number.isFinite(Number(current)) ||
                         Number(current) < config.target;
-                })
-                : selectedTargets;
+            });
             const alreadyComplete = selectedTargets.length - targets.length;
             recruitList.textContent = targets.slice(0, 100)
                 .map(item => `${item.id}: ${item.caption} · ` +
@@ -7840,7 +8258,7 @@ const KNOWN_VEHICLES = new Map([
             recruitStatus.textContent =
                 `${targets.length} Zielwachen offen · ${alreadyComplete} ` +
                 'bereits bei Soll laut Gebäude-API. Offene Wachen werden ' +
-                'beim Start live geprüft.';
+                'beim Start erneut geprüft.';
             return {
                 config,
                 targets,
@@ -7865,40 +8283,23 @@ const KNOWN_VEHICLES = new Map([
             // Auch bereits fertige Zielwachen bleiben als Quellen gesperrt.
             const targetIds = new Set(recruitment.selectedTargetIds);
             const excludedSources = new Set(config.excludedSources);
-            const sources = buildings
-                .filter(item => [6, 11].includes(
-                    Number(item.building_type)))
-                .filter(item => config.type === 11 ||
-                    Number(item.building_type) === 6)
-                .filter(item => !targetIds.has(Number(item.id)))
-                .filter(item => !excludedSources.has(Number(item.id)))
-                .filter(item => config.sourceScope !== 'selected' ||
-                    selectedCenters.has(centerId(item)))
-                .filter(item => config.sourceScope !== 'custom' || config.sourceCenters.includes(centerId(item)))
-                .map(item => ({
-                    id: Number(item.id),
-                    type: Number(item.building_type),
-                    caption: item.caption,
-                    reserve: config.mode === 'trained'
-                        ? 1
-                        : Number(item.building_type) === 11
-                            ? config.bepoReserve
-                            : config.policeReserve,
-                    available: Math.max(
-                        Number(item.personal_count ?? 0) -
-                            (config.mode === 'trained'
-                                ? 1
-                                : Number(item.building_type) === 11
-                                    ? config.bepoReserve
-                                    : config.policeReserve),
-                        0
-                    )
-                }))
+            const blockedCenters = new Set(config.excludedCenters);
+            const custom = new Set(config.sourceCenters);
+            const sources = sourceCandidates(config.type, targetIds)
+                .filter(item => inSourceScope(item, config.sourceScope, custom) &&
+                    !blockedCenters.has(centerId(item)) && !excludedSources.has(Number(item.id)))
+                .map(item => {
+                    const reserve = Number(item.building_type) === 11
+                        ? config.bepoReserve : config.policeReserve;
+                    return { id: Number(item.id), reserve,
+                        available: Math.max(Number(item.personal_count ?? 0) - reserve, 0) };
+                })
                 .filter(item => item.available > 0)
                 .sort((a, b) => b.available - a.available || a.id - b.id);
             const pools = new Map();
             const used = new Set();
-            let moved = 0;
+            const totals = { expected: 0, confirmed: 0 };
+            progressCards.recruit.transfers = totals;
             let errors = 0;
 
             try {
@@ -7909,105 +8310,17 @@ const KNOWN_VEHICLES = new Map([
 
                     const target = targets[index];
                     let failed = false;
+                    planStep('recruit', target.id, 'Personalbestand prüfen');
                     setPhase(`Polizei-/BePo-Personal: ${index + 1}/` +
                         `${targets.length} · ${buildingLabel(target.id)}`);
 
                     try {
-                        if (config.mode === 'mixed') {
-                            const result = await fillRecruitGroups(target, config.goals, sources, pools, used);
-                            if (cancelled && !result.confirmed && !result.uncertain) break;
-                            moved += result.confirmed;
-                            if (result.missing.length || result.uncertain) {
-                                throw new Error([
-                                    result.missing.length ? 'Fehlt: ' + describeGoals(result.missing) : '',
-                                    result.uncertain ? result.uncertain + ' Übernahmen unbestätigt' : ''
-                                ].filter(Boolean).join(' · '));
-                            }
-                        } else {
-                            const targetDoc = await recruitPersonnelDoc(target.id);
-                            const targetPersonnel = recruitEligible(
-                                targetDoc, target.id, config
-                            );
-                            const current = config.mode === 'trained'
-                                ? targetPersonnel.ids.length
-                                : targetPersonnel.total;
-                            const needed = Math.max(config.target - current, 0);
-                            const chosen = [];
-                            const reservations = [];
-
-                            for (const source of sources) {
-                                if (cancelled || chosen.length >= needed) {
-                                    break;
-                                }
-
-                                if (source.available <= 0) {
-                                    continue;
-                                }
-
-                                try {
-                                    if (!pools.has(source.id)) {
-                                        const doc = await recruitPersonnelDoc(source.id);
-                                        const personnel = recruitEligible(
-                                            doc, source.id, config
-                                        );
-                                        source.available = Math.max(
-                                            Math.min(source.available,
-                                                personnel.total - source.reserve),
-                                            0
-                                        );
-                                        pools.set(source.id, personnel.ids);
-                                    }
-
-                                    const pool = pools.get(source.id);
-                                    const count = Math.min(
-                                        needed - chosen.length,
-                                        source.available,
-                                        pool.length
-                                    );
-
-                                    if (count <= 0) {
-                                        continue;
-                                    }
-
-                                    const ids = pool.splice(0, count);
-                                    chosen.push(...ids);
-                                    source.available -= ids.length;
-                                    reservations.push({ source, pool, ids });
-                                } catch (error) {
-                                    log(`FEHLER Personalverschiebung · Quelle ` +
-                                        `${buildingLabel(source.id)}: ${error.message}`);
-                                    source.available = 0;
-                                }
-                            }
-
-                            if (cancelled) {
-                                for (const { source, pool, ids } of reservations) {
-                                    pool.unshift(...ids);
-                                    source.available += ids.length;
-                                }
-                                break;
-                            }
-
-                            if (chosen.length) {
-                                try {
-                                    await adoptPersonnel(target.id, chosen);
-                                    moved += chosen.length;
-                                } catch (error) {
-                                    for (const { source, pool, ids }
-                                        of reservations.reverse()) {
-                                        pool.unshift(...ids);
-                                        source.available += ids.length;
-                                    }
-                                    throw error;
-                                }
-                            }
-
-                            log(`${target.caption}: ${current} + ${chosen.length}` +
-                                ` / ${config.target}`);
-                        }
+                        await fillRecruitGroups(target, config, sources, pools, used, totals);
+                        if (cancelled) break;
                     } catch (error) {
                         errors++;
                         failed = true;
+                        planIssue('recruit', target.id, 'Übernahme', error.message);
                         onError(`Personalübernahme · ${buildingLabel(target.id)}: ` +
                             error.message);
                         log(`FEHLER Personalverschiebung · Ziel ` +
@@ -8016,18 +8329,16 @@ const KNOWN_VEHICLES = new Map([
 
                     recruitStatus.textContent =
                         `${index + 1}/${targets.length} Wachen · ` +
-                        `${moved} Personen übernommen · ${errors} Fehler`;
+                        `${totals.confirmed}/${totals.expected} Übernahmen bestätigt · ${errors} Fehler`;
                     updatePhase('recruit', index + 1,
                         buildingLabel(target.id), failed);
                     await sleep(ACTION_DELAY);
                 }
 
-                recruitStatus.textContent += cancelled
-                    ? ' · angehalten'
-                    : ' · abgeschlossen';
+                recruitStatus.textContent += cancelled ? ' · angehalten'
+                    : errors ? ' · unvollständig' : ' · abgeschlossen';
                 finishPhase('recruit', cancelled);
-                await loadBuildings(true);
-                drawStations();
+                if (totals.confirmed || errors) await afterBuildingChanges();
             } catch (error) {
                 recruitStatus.textContent =
                     `Fehler Personalverschiebung · Ablauf: ${error.message}`;
@@ -8338,6 +8649,7 @@ const KNOWN_VEHICLES = new Map([
                         break;
                     }
 
+                    planStep('sharing', item.id, item.type);
                     try {
                         const hrefs = snapshot.config.mode === 'share'
                             ? [item.shareHref, item.feeHref].filter(Boolean)
@@ -8348,6 +8660,7 @@ const KNOWN_VEHICLES = new Map([
                         }
 
                         for (const href of hrefs) {
+                            check();
                             const response = await fetch(
                                 new URL(href, location.origin).href, {
                                     credentials: 'same-origin',
@@ -8364,11 +8677,14 @@ const KNOWN_VEHICLES = new Map([
 
                         success++;
                     } catch (error) {
+                        if (cancelled && error.name === 'AbortError') break;
                         errors++;
+                        planIssue('sharing', item.id, item.type, error.message);
                         log(`FEHLER Freigaben · Gebäude ${item.id} ` +
                             `(${item.type}): ${error.message}`);
                     }
 
+                    manualDone('sharing', success, errors);
                     shareStatus.textContent =
                         `${success + errors}/${snapshot.targets.length} · ` +
                         `${success} erfolgreich · ${errors} Fehler`;
@@ -8435,7 +8751,7 @@ const KNOWN_VEHICLES = new Map([
         registerManualModule('trailer', 'Anhänger zuweisen',
             trailerPreview, trailerRun,
             () => trailerSnapshot && JSON.parse(trailerSnapshot),
-            snapshot => snapshot?.result.plan.length ?? 0);
+            trailerTaskCount);
         registerManualModule('sharing', 'Freigaben', sharePreview, shareRun,
             () => shareSnapshot && JSON.parse(shareSnapshot),
             snapshot => snapshot?.targets.length ?? 0);
@@ -8458,14 +8774,6 @@ const KNOWN_VEHICLES = new Map([
                 : id === 'refit' ? refitStatus : id === 'trailer' ? trailerStatus : shareStatus;
         }
 
-        function manualProgressFill(id) {
-            return id === 'quickSettings' ? quickFill
-                : id.startsWith('tool:') ? toolsProgressFill
-                : id === 'vehicleDelete' ? vehicleDeleteFill
-                : id === 'vehicleStatus' ? vehicleStatusFill
-                : id === 'refit' ? refitFill : id === 'trailer' ? trailerFill : shareFill;
-        }
-
         function durationText(seconds) {
             const value = Math.max(0, Math.round(seconds));
             const hours = Math.floor(value / 3600);
@@ -8477,14 +8785,14 @@ const KNOWN_VEHICLES = new Map([
 
         function totalSettingsSignature() {
             const controls = [
-                toolsTargetCenter, toolsMoveName, toolsName, toolsStart, toolsDigits,
+                centralPrefix, toolsTargetCenter, toolsMoveName, toolsName, toolsStart, toolsDigits,
                 toolsStaffTarget, toolsAutomatic, toolsDeleteStart,
                 toolsDeleteEvery, vehicleDeleteType, vehicleKeep,
                 vehicleEveryStation, vehicleStatusType, vehicleStatusTarget,
-                vehicleStatusKeep, trailerType, towType, recruitType,
-                recruitMode, recruitEducation, recruitTarget, ...Object.values(recruitGoalControls),
+                vehicleStatusKeep, recruitType,
+                recruitMode, recruitTarget, ...Object.values(recruitGoalControls),
                 recruitPoliceReserve, recruitBepoReserve,
-                recruitSourceScope, recruitExcludeSources, shareCenter,
+                recruitSourceScope, shareCenter,
                 shareMode, shareHospitals, shareCells,
                 shareHospitalPercent, shareCellPercent
             ];
@@ -8495,7 +8803,10 @@ const KNOWN_VEHICLES = new Map([
                 template: queuedCorePhases.size ? readTemplate() : null,
                 controls: controls.map(node => node.type === 'checkbox'
                     ? node.checked : node.value),
-                sourceCenters: [...sourceCenterIds].sort((a,b) => a-b),
+                trailerPairs: trailerSelection(),
+                sourceCenters: sortedSourceIds(sourceCenterIds),
+                excludedCenters: sortedSourceIds(excludedCenterIds),
+                excludedSources: sortedSourceIds(excludedStationIds),
                 refit: queuedManualModules.has('refit') ? refitSignature() : null,
                 quick: queuedManualModules.has('quickSettings')
                     ? quickChanges() : null
@@ -8535,6 +8846,45 @@ const KNOWN_VEHICLES = new Map([
             }
         }
 
+        // Werkzeuge teilen sich ein Formular. Den jeweils geprüften Plan wiederherstellen,
+        // statt bei jedem Modul die vollständige Vorschau erneut abzurufen.
+        function vehicleDataExpired() {
+            return !vehicleReadFrom || Date.now() - Date.parse(vehicleReadFrom) > 60000;
+        }
+
+        async function restoreManualPlan(item) {
+            const { id, snapshot } = item;
+            if (id.startsWith('tool:')) {
+                toolsSnapshot = JSON.stringify(snapshot);
+                staffCenterRows = item.staffRows ?? new Map();
+            } else if (id === 'sharing') {
+                shareSnapshot = JSON.stringify(snapshot);
+            } else if (id === 'quickSettings') {
+                quickSnapshot = JSON.stringify(snapshot);
+            } else if (id === 'refit') {
+                refitPlan = snapshot;
+            } else if (id === 'vehicleDelete') {
+                // Keine zusätzlichen Löschziele aus einer späteren Bestandsänderung übernehmen.
+                await readVehicleChanges();
+                vehicleDeleteSnapshot = JSON.stringify(snapshot);
+            } else if (id === 'vehicleStatus') {
+                if (vehicleDataExpired()) {
+                    await readVehicleChanges();
+                }
+                const signature = vehicleStatusSignature(vehicleStatusPlan());
+                if (!runRefresh.purchases && signature !== JSON.stringify(snapshot)) {
+                    throw new Error('Fahrzeugstatus seit der Vorschau geändert. Bitte neu planen.');
+                }
+                vehicleStatusSnapshot = signature;
+            } else if (id === 'trailer') {
+                // Änderungen nach Käufen berücksichtigen. Keine zweite Fahrzeug-Synchronisierung.
+                trailerSnapshot = runRefresh.purchases
+                    ? trailerSignature(await makeTrailerPlan()) : JSON.stringify(snapshot);
+            } else {
+                throw new Error('Unbekanntes Modul: ' + item.title);
+            }
+        }
+
         const previewCore = previewButton.onclick;
         const runCore = startButton.onclick;
         const stopCurrent = stopButton.onclick;
@@ -8547,24 +8897,43 @@ const KNOWN_VEHICLES = new Map([
         };
 
         previewButton.onclick = async () => {
-            if (previewScope) return previewCore();
-            if (busy || orchestrating) return;
+            if (previewScope) {
+                schedule.hidden = true;
+                totalProgressBar.hidden = true;
+                totalProgressText.textContent = '';
+                return previewCore();
+            }
+            if (busy || orchestrating || previewReads) return;
+            previewReads = {};
             overallStopRequested = false;
+            schedule.hidden = true;
+            boards.clear();
+            globalIssues = { issues: [] };
+            moduleList.replaceChildren();
+            issueList.replaceChildren();
+            totalProgressBar.hidden = true;
+            totalProgressText.textContent = '';
+            phaseText.textContent = '';
+            startButton.disabled = true;
             totalPlan = null;
             const manualIds = manualOrder.filter(id => queuedManualModules.has(id));
             const coreIds = new Set(queuedCorePhases);
             const hasCore = coreIds.size || recruitEnabled.checked;
             try {
+                if (selectionDirty && (confirmedActions.size || hasCore ||
+                    manualIds.some(id => actionBoxes.has(id)) || !manualIds.length)) {
+                    throw new Error('Klicke unter „Einstellungen“ erst auf „Auswahl übernehmen“.');
+                }
                 checkTotalConflicts(manualIds, coreIds);
                 if (!hasCore && !manualIds.length) {
-                    throw new Error('Erst ein Modul über „Zum Gesamtlauf“ hinzufügen.');
+                    throw new Error('Wähle unter „Einstellungen“ mindestens ein Modul aus und klicke auf „Auswahl übernehmen“.');
                 }
                 let coreSnapshot = null;
                 if (hasCore) {
                     await previewCore();
                     coreSnapshot = prepared;
-                    if (!coreSnapshot) throw new Error(
-                        'Kauf-/Personalvorschau fehlgeschlagen. Protokoll prüfen.');
+                    if (!coreSnapshot) throw new Error(planText.textContent ||
+                        'Die Vorschau für Wachen, Fahrzeuge oder Personal ist fehlgeschlagen. Details stehen im Protokoll.');
                 } else {
                     invalidate();
                     clearLog();
@@ -8577,7 +8946,7 @@ const KNOWN_VEHICLES = new Map([
                     }
                     const module = manualModules.get(id);
                     await module.preview.onclick();
-                    if(id==='refit'&&!module.snapshot())throw new Error(refitStatus.textContent);
+                    if (id === 'refit' && !module.snapshot()) throw new Error(refitStatus.textContent);
                     if (overallStopRequested) {
                         throw new Error('Vorschau angehalten.');
                     }
@@ -8589,11 +8958,14 @@ const KNOWN_VEHICLES = new Map([
                             quickStatus.textContent.trim())))) {
                         throw new Error(`${module.title}: ${manualStatus(id).textContent.trim() || 'Vorschau fehlgeschlagen.'}`);
                     }
-                    manual.push({ id, title: module.title, count, ...(id==='refit'?{snapshot}: {}) });
-                    log(`${module.title}: ${fmt(count)} offene Aufgaben.`);
+                    manual.push({ id, title: module.title, count, snapshot,
+                        staffRows: id === 'tool:staff' ? staffCenterRows : null });
+                    log(`${module.title}: ${fmt(count)} offene Aufgaben.` +
+                        (id === 'trailer' && snapshot?.result.missing
+                            ? ' Davon ' + snapshot.result.missing + ' ohne freies Zugfahrzeug.' : ''));
                 }
                 totalPlan = {
-                    createdAt: Date.now(), coreSnapshot, manual,
+                    createdAt: coreSnapshot?.createdAt ?? Date.now(), coreSnapshot, manual,
                     settings: totalSettingsSignature(),
                     selection: JSON.stringify({
                         centers: [...selectedCenters].sort((a, b) => a - b),
@@ -8612,14 +8984,22 @@ const KNOWN_VEHICLES = new Map([
                 planText.textContent = `Gesamtvorschau: ${fmt(coreCount + manualCount)} ` +
                     `offene Aufgaben in ${fmt((coreSnapshot?.phaseIds.length ?? 0) +
                         manual.filter(item => item.count).length)} Modulen.`;
+                buildSchedule(totalPlan);
+                phaseText.textContent = '';
+                phaseProgress.hidden = true;
                 startButton.disabled = coreCount + manualCount === 0;
                 showTab('run');
+                runPage.scrollIntoView({ block: 'start' });
             } catch (error) {
                 totalPlan = null;
                 startButton.disabled = true;
                 totalProgressBar.hidden = true;
                 totalProgressText.textContent = '';
+                schedule.hidden = true;
                 moduleError('Gesamtvorschau', 'Planung', error, planText);
+                setStatus(planText.textContent);
+            } finally {
+                previewReads = null;
             }
         };
 
@@ -8646,14 +9026,23 @@ const KNOWN_VEHICLES = new Map([
                         'Bitte Gesamtvorschau neu erstellen.'), planText);
                 return;
             }
+            const includesPurchases = plan.coreSnapshot?.phaseIds.includes('vehicle');
             const parts = [
                 ...(plan.coreSnapshot?.phaseIds.map(id =>
                     PHASES.find(phase => phase.id === id)?.title) ?? []),
-                ...plan.manual.filter(item => item.count).map(item => item.title)
+                ...plan.manual.filter(item => item.count || (includesPurchases &&
+                    ['vehicleStatus', 'trailer'].includes(item.id))).map(item => item.title)
             ].filter(Boolean);
             if (!window.confirm(`${parts.length} Module starten?\n\n` +
                 parts.join('\n'))) return;
             orchestrating = true;
+            scheduleRunning = true;
+            phaseText.textContent = planText.textContent = '';
+            setStatus('Gesamtlauf aktiv');
+            showTab('run');
+            planStep('', null, 'Gesamtlauf wird vorbereitet …');
+            totalProgressText.scrollIntoView({ block: 'start' });
+            runRefresh = { buildings: false, vehicles: false, purchases: false };
             overallStopRequested = false;
             suppressCompletion = true;
             startButton.disabled = true;
@@ -8676,27 +9065,26 @@ const KNOWN_VEHICLES = new Map([
             let aborted = false;
             const startedAt = performance.now();
             const updateTotalProgress = () => {
-                let processed = done + errors;
-                if (activeProgress?.kind === 'core') {
-                    processed += plan.coreSnapshot.phaseIds.reduce((sum, id) =>
-                        sum + (progressCards[id]?.done ?? 0), 0);
-                } else if (activeProgress?.kind === 'manual') {
-                    const width = parseFloat(
-                        manualProgressFill(activeProgress.id).style.width) || 0;
-                    processed += Math.round(activeProgress.count *
-                        Math.min(100, width) / 100);
+
+                let processed = 0;
+                plan.taskTotal = 0;
+                for (const row of results) {
+                    const board = boards.get(row.id);
+                    const corePhase = activeProgress?.kind === 'core' && plan.coreSnapshot.phaseIds.includes(row.id)
+                        ? progressCards[row.id] : null;
+                    const total = board?.total ?? row.total;
+                    plan.taskTotal += total;
+                    processed += Math.min(total, corePhase ? corePhase.done :
+                        activeProgress?.id === row.id ? board.ok + board.failed : row.done + row.errors);
                 }
-                processed = Math.min(plan.taskTotal, processed);
                 totalProgressFill.style.width = plan.taskTotal
                     ? `${Math.round(processed / plan.taskTotal * 100)}%` : '0%';
-                const elapsed = (performance.now() - startedAt) / 1000;
-                const remaining = processed > 0 && processed < plan.taskTotal
-                    ? ` · Restzeit ca. ${durationText(
-                        elapsed / processed * (plan.taskTotal - processed))}`
-                    : '';
-                totalProgressText.textContent = `${fmt(processed)} / ` +
-                    `${fmt(plan.taskTotal)} Aufgaben${remaining}`;
+                const now = performance.now();
+                planText.textContent = moduleProgressText(boards.get(currentModule), now);
+                totalProgressText.textContent = fmt(processed) + ' / ' + fmt(plan.taskTotal) +
+                    ' Aufgaben bearbeitet · Laufzeit ' + durationText((now - startedAt) / 1000);
             };
+            updateTotalProgress();
             const progressTimer = setInterval(updateTotalProgress, 500);
             try {
                 if (plan.coreSnapshot?.phaseIds.length) {
@@ -8726,14 +9114,20 @@ const KNOWN_VEHICLES = new Map([
                                         : phase.status === 'running' ? 'failed' : phase.status
                                 });
                             }
+                            if (id === 'recruit' && phase.transfers && phase.status !== 'pending') {
+                                row.note = phase.transfers.confirmed + '/' + phase.transfers.expected +
+                                    ' Übernahmen bestätigt';
+                            }
                             if (id === 'vehicle' && core.verificationFailed) {
-                                row.errors++;
+                                row.done = Math.max(0, row.done - (phase.unconfirmed || 0));
+                                row.errors += phase.unconfirmed || 1;
                                 row.status = 'failed';
                             }
                             if (id === core.errorPhase && core.fatal) {
                                 row.errors++;
                                 row.status = 'failed';
                             }
+                            paintBoard(row);
                             done += row.done;
                             coreErrors += row.errors;
                         }
@@ -8742,18 +9136,40 @@ const KNOWN_VEHICLES = new Map([
                     activeProgress = null;
                     updateTotalProgress();
                     if (core?.stopped) overallStopRequested = true;
+                    if (core?.verificationFailed) runRefresh.purchaseFailed = true;
                     if (!core || core.fatal) {
                         aborted = true;
-                        log('Kauf-/Personalphasen fehlgeschlagen. Weitere Module nicht gestartet.');
+                        log('Der Lauf wurde abgebrochen. Die übrigen Module wurden nicht gestartet.');
                     }
                 }
                 for (const item of plan.manual) {
                     if (overallStopRequested || aborted) break;
-                    if (!item.count) continue;
+                    const dependsOnFleet = item.id === 'vehicleStatus' || item.id === 'trailer';
+                    if (!item.count && !(dependsOnFleet && runRefresh.purchases)) continue;
                     activeResult = resultById.get(item.id);
                     const module = manualModules.get(item.id);
-                    if(item.id==='refit')refitPlan=item.snapshot;
-                    else await module.preview.onclick();
+                    phaseText.textContent = '';
+                    planStep(item.id, null, 'Vorbereitung');
+                    paintBoard({ ...activeResult, status: 'running' });
+                    if (dependsOnFleet && runRefresh.purchaseFailed) {
+                        activeResult.status = 'failed';
+                        activeResult.note = 'Fahrzeugkauf nicht bestätigt';
+                        activeResult.errors = 1;
+                        errors++;
+                        planIssue(item.id, null, 'Voraussetzung', activeResult.note); paintBoard(activeResult);
+                        activeResult = null;
+                        continue;
+                    }
+                    const readsLive = item.id === 'vehicleDelete' ||
+                        (item.id === 'vehicleStatus' && vehicleDataExpired()) ||
+                        (item.id === 'trailer' && runRefresh.purchases);
+                    if (readsLive) setBusy(true, true);
+                    cancelled = false;
+                    try {
+                        await restoreManualPlan(item);
+                    } finally {
+                        if (readsLive) setBusy(false);
+                    }
                     if (overallStopRequested) {
                         activeResult = null;
                         break;
@@ -8764,20 +9180,28 @@ const KNOWN_VEHICLES = new Map([
                             'nicht mehr verfügbar. Modul übersprungen.');
                         errors++;
                         Object.assign(activeResult, { errors: 1, status: 'failed' });
+                        planIssue(item.id, null, 'Start', 'Vorschau nicht mehr verfügbar'); paintBoard(activeResult);
                         activeResult = null;
                         continue;
                     }
                     activeResult.total = module.count(fresh);
+                    const board = boards.get(item.id);
+                    board.total = activeResult.total;
+                    if (dependsOnFleet && (readsLive || runRefresh.purchases))
+                        showDemand(board, planGroups(item.id, null, fresh));
+                    if (item.id === 'trailer' && fresh.result.missing) {
+                        activeResult.note = fresh.result.missing + ' ohne freies Zugfahrzeug';
+                    }
                     if (!activeResult.total) {
                         activeResult.status = 'skipped';
+                        paintBoard(activeResult);
                         activeResult = null;
                         continue;
                     }
                     lastModuleResults.delete(module.title);
                     if (item.id === 'quickSettings') suppressCoreConfirm = true;
                     activeProgress = {
-                        kind: 'manual', id: item.id,
-                        count: module.count(fresh)
+                        kind: 'manual', id: item.id
                     };
                     try {
                         await module.run.onclick();
@@ -8790,17 +9214,19 @@ const KNOWN_VEHICLES = new Map([
                         errors++;
                         log(`FEHLER ${module.title}: Ablauf nicht abgeschlossen.`);
                         Object.assign(activeResult, { errors: 1, status: 'failed' });
+                        planIssue(item.id, null, 'Ausführung', 'Ablauf nicht abgeschlossen'); paintBoard(activeResult);
                         activeResult = null;
                         continue;
                     }
                     done += result.done;
                     errors += result.errors;
-                    updateTotalProgress();
                     Object.assign(activeResult, {
                         done: result.done, errors: result.errors,
                         status: result.stopped ? 'stopped'
                             : result.errors ? 'failed' : 'done'
                     });
+                    paintBoard(activeResult);
+                    updateTotalProgress();
                     activeResult = null;
                     if (result.stopped) {
                         overallStopRequested = true;
@@ -8820,13 +9246,38 @@ const KNOWN_VEHICLES = new Map([
             } finally {
                 clearInterval(progressTimer);
                 activeProgress = null;
-                if (!overallStopRequested && !aborted) {
-                    totalProgressFill.style.width = '100%';
-                    totalProgressText.textContent = `${fmt(plan.taskTotal)} / ` +
-                        `${fmt(plan.taskTotal)} Aufgaben · fertig`;
-                } else {
-                    updateTotalProgress();
+                const changes = runRefresh;
+                runRefresh = null;
+                planStep('', null, 'Abschlussabgleich …');
+                await finishRunRefresh(changes);
+                if (changes.failed) {
+                    errors++;
+                    results.push({ title: 'Abschlussabgleich', done: 0, total: 0,
+                        errors: 1, status: 'failed' });
                 }
+                const actualTotal = results.reduce((sum, item) => sum + item.total, 0);
+                const complete = !overallStopRequested && !aborted && !errors &&
+                    results.every(completionModuleOk);
+                totalProgressFill.style.width = complete ? '100%' :
+                    (actualTotal ? (100 * done / actualTotal) + '%' : '0%');
+                totalProgressText.textContent = fmt(done) + ' / ' + fmt(actualTotal) +
+                    ' Aufgaben erfolgreich · ' + (overallStopRequested ? 'angehalten' :
+                        complete ? 'fertig' : 'mit Fehlern beendet');
+                scheduleRunning = false;
+                for (const result of results) {
+                    if (result.id) paintBoard(result.status === 'pending' ? { ...result, status: 'blocked' } : result);
+                }
+                for (const b of boards.values()) {
+                    if (b.node.dataset.state === 'pending') paintBoard({ id: b.id, total: b.total,
+                        done: 0, status: overallStopRequested || aborted ? 'blocked' : 'skipped' });
+                }
+                const outcome = overallStopRequested ? 'Angehalten' : complete ? 'Abgeschlossen' : 'Mit Fehlern beendet';
+                liveStep.textContent = outcome + ' · Laufzeit ' + durationText((performance.now() - startedAt) / 1000) +
+                    (errors ? ' · Fehlerdetails aufklappen' : '');
+                phaseText.textContent = '';
+                planText.textContent = '';
+                setStatus(outcome);
+                currentModule = '';
                 log('\n--- Gesamtlauf: Ergebnis ---');
                 for (const result of results) {
                     log(`${result.title}: ${fmt(result.done)} / ${fmt(result.total)} erfolgreich · ` +
@@ -8849,13 +9300,14 @@ const KNOWN_VEHICLES = new Map([
         // =================================================
 
         async function manualRefresh(mode) {
-            if (busy) {
+            if (busy || orchestrating || previewReads) {
                 return;
             }
 
             const scope = {
-                all: 'Gebäude vollständig und Fahrzeuge',
-                buildings: 'Gebäude vollständig',
+                all: 'Gebäude und Fahrzeuge',
+                buildings: 'Gebäude',
+                rebuild: 'Gebäude vollständig',
                 vehicles: 'Fahrzeuge'
             }[mode] ?? mode;
 
@@ -8873,21 +9325,15 @@ const KNOWN_VEHICLES = new Map([
             try {
                 if (
                     mode === 'all' ||
-                    mode === 'buildings'
+                    mode === 'buildings' || mode === 'rebuild'
                 ) {
-                    // maxAge=0 allein startet in der Skriptbasis nur einen
-                    // inkrementellen Abruf. Ein manueller Abgleich soll auch
-                    // bereits gekaufte, dabei übersehene Erweiterungen neu
-                    // aus dem vollständigen Gebäudebestand lesen.
-                    const state = await getSyncState(db, 'buildings');
-                    await writeSyncState(db, 'buildings', {
-                        ...state,
-                        inProgress: false,
-                        resumeUrl: null,
-                        complete: false,
-                        checkedAt: 0,
-                        fullSyncAt: 0
-                    });
+                    if (mode === 'rebuild') {
+                        const state = await getSyncState(db, 'buildings');
+                        if (state?.inProgress) throw new Error('Laufende Synchronisierung zuerst abschließen.');
+                        await writeSyncState(db, 'buildings', {
+                            ...state, complete: false, checkedAt: 0, fullSyncAt: 0
+                        });
+                    }
                     await loadBuildings(true);
 
                     drawCenters();
@@ -8900,7 +9346,7 @@ const KNOWN_VEHICLES = new Map([
                     mode === 'all' ||
                     mode === 'vehicles'
                 ) {
-                    await loadVehicles(true);
+                    await loadVehicles();
                 }
 
                 setStatus(
@@ -8926,9 +9372,10 @@ const KNOWN_VEHICLES = new Map([
 
         refreshVehicles.onclick = () =>
             manualRefresh('vehicles');
+        rebuildBuildingCache.onclick = () => manualRefresh('rebuild');
 
         for (const [pageId, pageNode] of pages) {
-            if (['buildingTools', 'vehicleTools', 'trailers',
+            if (['stats', 'run', 'buildingTools', 'vehicleTools', 'trailers',
                 'recruiters', 'sharing', 'quickSettings'].includes(pageId)) {
                 continue;
             }
@@ -8948,7 +9395,7 @@ const KNOWN_VEHICLES = new Map([
 
             pageNode.addEventListener(
                 'change', event => {
-                    if (![quickSearch]
+                    if (![quickSearch, centerSearch, stationSearch]
                         .includes(event.target)) {
                         invalidate();
                         drawSummary();
@@ -8961,6 +9408,7 @@ const KNOWN_VEHICLES = new Map([
         // Restzeit für Vorschau und eigenständige Modul-Fortschrittsbalken.
         // Die Kernphasen haben zusätzlich ihre eigene Zeitberechnung.
         for (const bar of root.querySelectorAll('.aio-preview-progress')) {
+            if (bar === totalProgressBar) continue;
             const fill = bar.querySelector('.aio-preview-fill');
             const eta = el('span', 'aio-module-eta');
             bar.after(eta);
@@ -9019,7 +9467,7 @@ const KNOWN_VEHICLES = new Map([
         const statsView = select([['overview','Übersicht'],['buildings','Gebäude'],['vehicles','Fahrzeuge'],['staff','Personal'],['extensions','Erweiterungen']]);
         const statsGroup = select([['type','Nach Typ'],['center','Nach Leitstelle'],['org','Nach Organisation']]);
         const statsSearch = input('search','Tabelle durchsuchen …');
-        const statsRefresh = button('Statistik aktualisieren (lokaler Cache)');
+        const statsRefresh = button('Gespeicherte Daten neu einlesen');
         const statsExportType = select([['vehicles','Fahrzeugbestand nach Typ'],['buildings','Gebäudebestand nach Typ'],['centers','Leitstellenübersicht'],['extensions','Erweiterungen nach Typ'],['matrix','Bestandsmatrix je Leitstelle'],['summary','Aktuelle Statistiktabelle']]);
         const statsExport = button('CSV exportieren');
         const statsInfo = el('p','aio-muted');
@@ -9043,7 +9491,7 @@ const KNOWN_VEHICLES = new Map([
         const statsVehicleOrg = (v,b) => [28,29,74].includes(vehicleType(v)) ? 'Rettungsdienst' :
             [52,94].includes(vehicleType(v)) ? 'BePol' : statsOrganization(Number(b?.building_type));
         const statsColors = ['#4c91ce','#5cb85c','#e4a344','#a68bd1','#db7777','#4eb5ad','#8c9aaa','#c4b65d'];
-        statsPage.append(panel('Bestandsstatistik','Rein lesende Auswertung der gemeinsamen IndexedDB. Keine automatischen Spielaktionen oder API-Abfragen.'),
+        statsPage.append(panel('Bestandsstatistik','Die Statistik verwendet die im Browser gespeicherten Daten. Für aktuelle Zahlen kannst du unten die Gebäude- und Fahrzeugdaten aktualisieren.'),
             row(field('Leitstellen',statsScope),field('Organisation',statsOrg),field('Gebäudetyp',statsBuilding),field('Fahrzeugtyp',statsVehicle)),
             row(field('Auswertung',statsView),field('Gruppierung',statsGroup),statsRefresh),
             row(field('CSV-Auswertung',statsExportType),statsExport),
@@ -9072,7 +9520,7 @@ const KNOWN_VEHICLES = new Map([
                 statsSetOptions(statsVehicle,'Alle Fahrzeugtypen',[...new Map(vs.map(v=>[vehicleType(v),statsVehicleNames.get(vehicleType(v))??'Fahrzeug '+vehicleType(v)]))].sort((a,b)=>a[1].localeCompare(b[1],'de')));
                 resetStatsPage();
             } catch(error) {
-                statsSnapshot=null;statsFiltered=null;statsInfo.textContent='Cache konnte nicht gelesen werden: '+error.message;
+                statsSnapshot=null;statsFiltered=null;statsInfo.textContent='Gespeicherte Daten konnten nicht geladen werden: '+error.message;
                 statsCards.replaceChildren();statsCharts.replaceChildren();statsTable.replaceChildren();statsPager.replaceChildren();
             } finally {statsLoading=false;statsRefresh.disabled=busy;statsExport.disabled=busy||!statsSnapshot;}
         }
@@ -9166,9 +9614,9 @@ const KNOWN_VEHICLES = new Map([
                 statsCount(fms,status==null?'Unbekannt':'FMS '+status);
                 const crew=vehicleCrew(v),max=vehicleMax(v);if(crew!=null){g.crew+=crew;g.crewKnown++;}if(max!=null){g.max+=max;g.maxKnown++;}groupsV.set(key,g);
             }
-            statsInfo.textContent='Cache gelesen um '+readAt.toLocaleTimeString('de-DE')+' · '+(complete?'Fahrzeugcache als vollständig markiert':'Fahrzeugcache möglicherweise unvollständig')+' · Gebäude/Personal/Erweiterungen beziehen sich auf Wachentyp, Fahrzeugorganisation auf die Fahrzeugzuordnung. Fehlende API-Werte bleiben unbekannt.';
+            statsInfo.textContent='Daten eingelesen um '+readAt.toLocaleTimeString('de-DE')+' · '+(complete?'Fahrzeugdaten vollständig eingelesen':'Fahrzeugbestand möglicherweise unvollständig')+' · Für Wachen, Personal und Erweiterungen zählt der Wachentyp. Fahrzeuge werden nach ihrer Organisation gezählt.';
             statsCards.replaceChildren();statsCharts.replaceChildren();
-            statsCard('Leitstellen',fmt(centerIds.size));statsCard('Gebäude',fmt(filteredBuildings.length));statsCard('Fahrzeuge im Cache',fmt(filteredVehicles.length));
+            statsCard('Leitstellen',fmt(centerIds.size));statsCard('Gebäude',fmt(filteredBuildings.length));statsCard('Gespeicherte Fahrzeuge',fmt(filteredVehicles.length));
             statsCard('Personal (bekannte Werte)',staffKnown?fmt(staff):'–');statsCard('Erweiterungen',fmt(extCount));
             const view=statsView.value;
             if(view==='overview'){
@@ -9315,16 +9763,16 @@ const KNOWN_VEHICLES = new Map([
         const refitName=input('text','Pflichtfeld – mindestens 2 Zeichen');
         refitName.minLength=2;
         const refitReusable=input('checkbox');
-        const refitNewOptions=row(field('Name der Umrüstung *',refitName),field('Als Spielvorlage speichern',refitReusable));
+        const refitNewOptions=row(field('Name der Umrüstung *',refitName),field('Im Spiel als Vorlage speichern',refitReusable));
         refitNewOptions.hidden=true;
         let refitLimits=new Map(),refitInputs=new Map(),refitLoadedType='';
         const refitPreview=button('Vorschau');
         const refitRun=button('Starten','primary');
         const refitProgress=el('div','aio-preview-progress');
         const refitFill=el('div','aio-preview-fill');refitProgress.append(refitFill);
-        const refitStatus=el('p','aio-muted','Fahrzeugtyp und Spielvorlage auswählen.');
+        const refitStatus=el('p','aio-muted','Wähle einen Fahrzeugtyp und klicke auf „Umrüstoptionen laden“.');
         const refitLog=el('pre','aio-log aio-module-log');
-        const refitNodes=[panel('Fahrzeugumrüstung','Nur FMS 2 · Nur Credits · Prüfung der aktuellen Fahrzeugwerte.'),
+        const refitNodes=[panel('Fahrzeugumrüstung','Umgerüstet werden nur Fahrzeuge in Status 2. Bezahlt wird mit Credits. Laufende Umrüstungen zählen zum Soll.'),
             row(field('Fahrzeugtyp',refitType),field('Umrüstvorlage',refitTemplate),refitLoad,field('Sollanzahl je Wache',refitTarget)),
             refitEditor,refitNewOptions,row(refitPreview,refitRun),refitStatus,refitProgress,refitLog];
         let refitPlan=null;
@@ -9415,18 +9863,18 @@ const KNOWN_VEHICLES = new Map([
                 const scale=el('div','aio-refit-scale');scale.append(el('span','',fmt(min)),el('span','','Schrittweite '+fmt(step)),el('span','',fmt(max)));
                 wrap.append(el('strong','',label),line,scale);refitEditor.append(wrap);
             }
-            refitEditor.append(el('p','aio-muted','Grenzwerte aus dem aktuellen Spielformular. Umrüstung ausschließlich mit Credits.'));
+            refitEditor.append(el('p','aio-muted','Die zulässigen Werte gibt das Spiel vor.'));
         }
         refitType.onchange=resetRefitEditor;
         refitTemplate.onchange=()=>{clearRefit();drawRefitEditor();};
         refitName.oninput=refitReusable.onchange=refitTarget.oninput=clearRefit;
         async function refitReadVehicleCache(){
             const state=await getSyncState(db,'vehicles');
-            if(!state?.complete||state.inProgress)throw Error('Fahrzeugcache fehlt, ist unvollständig oder wird gerade aktualisiert. Bitte Fahrzeug-API einmal manuell aktualisieren.');
+            if(!state?.complete||state.inProgress)throw Error('Die Fahrzeugdaten sind noch nicht vollständig. Warte, bis die Aktualisierung abgeschlossen ist, oder klicke auf „Fahrzeug-API aktualisieren“.');
             const cached=await getAllData(db,'vehicles');
-            if(!cached.length)throw Error('Fahrzeugcache leer. Bitte Fahrzeug-API einmal manuell aktualisieren.');
+            if(!cached.length)throw Error('Es sind keine Fahrzeugdaten gespeichert. Klicke auf „Fahrzeug-API aktualisieren“.');
             vehicles=cached;rebuildVehicles();
-            // Keine API-Synchronisierung und kein Setzen von vehicleLoaded: andere Module behalten ihre bisherige Aktualisierungslogik.
+            vehicleReadFrom = null;
         }
         refitLoad.onclick=async()=>{
             if(busy||orchestrating)return;
@@ -9436,10 +9884,10 @@ const KNOWN_VEHICLES = new Map([
                 await refitReadVehicleCache();
                 const list=selectedToolBuildings().flatMap(b=>vehiclesOf(b.id,Number(refitType.value)));
                 const sample=list.find(v=>statusOf(v)===2)??list[0];
-                if(!sample)throw Error('Kein passendes Fahrzeug in ausgewählten Wachen.');
+                if(!sample)throw Error('An den ausgewählten Wachen gibt es kein Fahrzeug dieses Typs.');
                 const form=await refitForm(Number(sample.id));
                 refitLimits=form?.limits??new Map();refitLoadedType=refitType.value;
-                refitTemplate.replaceChildren(new Option('Umrüstung auswählen',''),...(refitLimits.size?[new Option('Neue individuelle Umrüstung','custom')]:[]),...(form?.templates??[]).map(o=>new Option(o.textContent.trim(),o.value)));
+                refitTemplate.replaceChildren(new Option('Umrüstung auswählen',''),...(refitLimits.size?[new Option('Eigene Umrüstung','custom')]:[]),...(form?.templates??[]).map(o=>new Option(o.textContent.trim(),o.value)));
                 if(refitLimits.size)refitTemplate.value='custom';
                 drawRefitEditor();
                 refitStatus.textContent=refitLimits.size+' einstellbare Eigenschaften · '+(form?.templates.length??0)+' Spielvorlagen gefunden.';
@@ -9469,7 +9917,7 @@ const KNOWN_VEHICLES = new Map([
             clearRefit();cancelled=false;setBusy(true,true);refitLog.textContent='';refitFill.style.width='0%';
             try{
                 const target=Number(refitTarget.value),type=Number(refitType.value),template=refitTemplate.value;
-                if(!refitType.value||!template||!Number.isSafeInteger(target)||target<1)throw Error('Typ, Vorlage und Sollanzahl prüfen.');
+                if(!refitType.value||!template||!Number.isSafeInteger(target)||target<1)throw Error('Wähle Fahrzeugtyp und Umrüstung. Die Sollanzahl je Wache muss mindestens 1 sein.');
                 const stations=selectedToolBuildings();if(!stations.length)throw Error('Wachen auswählen.');
                 await refitReadVehicleCache();
                 const custom=template==='custom';
@@ -9511,6 +9959,7 @@ const KNOWN_VEHICLES = new Map([
             if(!plan.tasks.length)return;
             clearRefit();cancelled=false;setBusy(true,true);refitFill.style.width='0%';
             let done=0,errors=0;
+            let activeRefit;
             try{
                 if(!plan.custom){
                     const current=await refitValues(plan.template);
@@ -9519,6 +9968,7 @@ const KNOWN_VEHICLES = new Map([
                 const stationChecks=new Map();
                 for(const task of plan.tasks){
                     if(cancelled||overallStopRequested&&orchestrating)break;
+                    activeRefit = task; planStep('refit', task.building, 'Fahrzeug #' + task.id);
                     const b=buildingById.get(task.building);
                     if(!b)throw Error('Wache nicht gefunden.');
                     let scan=stationChecks.get(task.building);
@@ -9541,14 +9991,15 @@ const KNOWN_VEHICLES = new Map([
                         await sleep(delay);
                         if(refitRunning(refitRows(await fetchPage('/buildings/'+task.building)).get(task.id),task.id)){verified=true;break;}
                     }
-                    if(!verified)throw Error('Start nicht bestätigt – keine automatische Wiederholung.');
+                    if(!verified)throw Error('Der Start der Umrüstung wurde nicht bestätigt. Prüfe das Fahrzeug vor einem erneuten Versuch.');
                     scan.running++;scan.candidates=scan.candidates.filter(id=>id!==task.id);
                     done++;log('Umrüstung gestartet: '+task.id);
+                    manualDone('refit', done, errors);
                     refitFill.style.width=Math.round(done/plan.tasks.length*100)+'%';
                     refitStatus.textContent=fmt(done)+' / '+fmt(plan.tasks.length)+' gestartet';
                     await sleep(ACTION_DELAY);
                 }
-            }catch(e){errors++;log('Umrüstung: '+e.message);refitLog.textContent+='\nFehler: '+e.message;}
+            }catch(e){errors++;planIssue('refit',activeRefit?.building,activeRefit?'Fahrzeug #'+activeRefit.id:'Vorlage',e.message);log('Umrüstung: '+e.message);refitLog.textContent+='\nFehler: '+e.message;}
             finally{refitStatus.textContent=fmt(done)+' gestartet · '+fmt(errors)+' Fehler'+(cancelled?' · angehalten':'')+' · neue Vorschau erforderlich';finishModule('Fahrzeugumrüstung',done,errors,cancelled);cancelled=false;setBusy(false);}
         };
 
@@ -9595,7 +10046,7 @@ const KNOWN_VEHICLES = new Map([
         };
         const selection = el('section', 'aio-config-selection');
         selection.append(panel('Wachentyp & Aktionen',
-            'Gebäudetyp und Module auswählen, anschließend Auswahl übernehmen. Nur bestätigte Module werden angezeigt.'),
+            'Wähle den Gebäudetyp und die gewünschten Aktionen. Mit „Auswahl übernehmen“ fügst du sie dem Gesamtlauf hinzu.'),
             row(typeField));
         const selectionGrid = el('div', 'aio-config-grid');
         const applySelection = button('Auswahl übernehmen', 'primary');
@@ -9606,7 +10057,7 @@ const KNOWN_VEHICLES = new Map([
         selection.append(moduleSelection);
         const savedSettings = el('section', 'aio-config-save');
         savedSettings.append(centralTypeLabel, row(field('Namenspräfix', centralPrefix),
-            field('Personal-Soll', centralStaff), field('Automatische Werbung', centralHiring)),
+            field('Soll-Personal', centralStaff), field('Automatische Werbung', centralHiring)),
             row(centralSave, centralLoad));
         // Die Einstellungen für Wachenpersonal bleiben mit der bisherigen
         // manuellen Aktion verknüpft; keine zweite Ausführungslogik.
@@ -9710,6 +10161,7 @@ const KNOWN_VEHICLES = new Map([
             moduleArea.replaceChildren(...visible.map(section => section.details));
             if ([...confirmedActions].some(id => manualBuildingIds.has(id))) moduleArea.append(toolsFeedback);
             settingsFooter.hidden = !buildingType.value;
+            if (confirmedActions.has('recruit')) drawSourceCenters();
             if(confirmedActions.has('refit'))refitRefreshTypes();
             if (vehiclePhaseIds.some(id=>confirmedActions.has(id))) {
                 populateVehicleCatalog();
@@ -9752,7 +10204,7 @@ const KNOWN_VEHICLES = new Map([
             saveCurrentSettings();
         };
         function syncConfigurationSelection() {
-            for (const [id, box] of actionBoxes) {
+            for (const id of actionBoxes.keys()) {
                 const selected = id === 'recruit' ? recruitEnabled.checked : queuedCorePhases.has(id) || queuedManualModules.has(id);
                 if (id === 'recruit') recruitAdd.textContent = selected ? 'Aus Gesamtlauf entfernen' : 'Zum Gesamtlauf';
                 // Modulauswahl ist unabhängig von der Freigabe zum Gesamtlauf.
@@ -9773,16 +10225,16 @@ const KNOWN_VEHICLES = new Map([
             toolsName, toolsMoveName, toolsTargetCenter, toolsStart, toolsDigits,
             toolsDeleteStart, toolsDeleteEvery, vehicleDeleteType, vehicleKeep,
             vehicleEveryStation, vehicleStatusType, vehicleStatusTarget, vehicleStatusKeep,
-            trailerType, towType, recruitMode, recruitEducation, recruitTarget, ...recruitGoalControls,
-            recruitPoliceReserve, recruitBepoReserve, recruitSourceScope, recruitExcludeSources
+            recruitMode, recruitTarget, ...recruitGoalControls,
+            recruitPoliceReserve, recruitBepoReserve, recruitSourceScope
         };
         const perTypeDefaults = {
             refitType:'', refitTarget:'1',
             toolsName:'', toolsMoveName:'', toolsTargetCenter:'', toolsStart:'1', toolsDigits:'3',
             toolsDeleteStart:'1', toolsDeleteEvery:'1', vehicleDeleteType:'', vehicleKeep:'0',
             vehicleEveryStation:'1', vehicleStatusType:'', vehicleStatusTarget:'6', vehicleStatusKeep:'0',
-            trailerType:'', towType:'', recruitMode:'untrained', recruitEducation:'zugfuehrer',
-            recruitPoliceReserve:'36', recruitBepoReserve:'244', recruitSourceScope:'all', recruitExcludeSources:''
+            recruitMode:'untrained',
+            recruitPoliceReserve:'36', recruitBepoReserve:'244', recruitSourceScope:'all'
         };
         function writeCentralSettings() {
             const snapshot = JSON.parse(JSON.stringify(centralSettings));
@@ -9815,7 +10267,10 @@ const KNOWN_VEHICLES = new Map([
                 level:rawNumber(targetLevel),enabled:stateFrom(buildingState),vehicles,extensions,
                 modules:[...actionBoxes].filter(([,box])=>box.checked).map(([id])=>id),
                 tools:Object.fromEntries(Object.entries(perTypeControls).map(([name,node])=>[name,node.value])),
-                sourceCenters:[...sourceCenterIds]};
+                trailerPairs: trailerSelection(),
+                sourceCenters: sortedSourceIds(sourceCenterIds),
+                excludedCenters: sortedSourceIds(excludedCenterIds),
+                excludedSources: sortedSourceIds(excludedStationIds) };
             autoSaveStatus.textContent = 'Änderungen werden automatisch gespeichert.';
             writeCentralSettings();
         }
@@ -9823,17 +10278,26 @@ const KNOWN_VEHICLES = new Map([
             const key = buildingType.value;
             const cfg = centralSettings[key];
             refitRefreshTypes();
-            refreshTrailerTypes(cfg?.tools?.trailerType, cfg?.tools?.towType);
+            refreshTrailerTypes(cfg?.trailerPairs ??
+                [[Number(cfg?.tools?.trailerType), Number(cfg?.tools?.towType)]]);
             for (const [name,node] of Object.entries(perTypeControls)) {
-                if (node === trailerType || node === towType) continue;
+
                 const value = String(cfg?.tools?.[name] ?? (name==='recruitTarget' ? (key==='11'?'110':'36') : perTypeDefaults[name] ?? ''));
                 if (node.tagName !== 'SELECT' || [...node.options].some(x=>x.value===value)) node.value = value;
                 else if (node.options.length) node.selectedIndex = 0;
             }
-            if (key==='6') recruitMode.value='untrained';
+            if (key === '11' && cfg?.tools?.recruitMode === 'trained') {
+                const previous = recruitGoals.get(cfg.tools.recruitEducation ?? 'zugfuehrer');
+                for (const goal of recruitGoals.values()) goal.node.value = '';
+                if (previous) previous.node.value = cfg.tools.recruitTarget ?? '';
+                recruitMode.value = 'mixed';
+                recruitTarget.value = '110';
+            }
             syncRecruitFields();
-            sourceCenterIds.clear();
-            for (const id of cfg?.sourceCenters ?? []) sourceCenterIds.add(Number(id));
+            restoreSourceIds(sourceCenterIds, cfg?.sourceCenters);
+            restoreSourceIds(excludedCenterIds, cfg?.excludedCenters);
+            restoreSourceIds(excludedStationIds, cfg?.excludedSources ?? cfg?.tools?.recruitExcludeSources);
+            for (const picker of [includeCenters, excludeCenters, excludeStations]) picker.reset();
             drawSourceCenters();
             for (const [id,box] of actionBoxes) {
                 box.checked = (cfg?.modules ?? []).includes(id) &&
@@ -9880,7 +10344,7 @@ const KNOWN_VEHICLES = new Map([
             invalidate();
         });
         buildingsPage.addEventListener('input', event => {
-            if (moduleArea.contains(event.target) && event.target!==sourceSearch && event.target!==vehicleSearch) saveCurrentSettings();
+            if (moduleArea.contains(event.target) && event.target!==vehicleSearch) saveCurrentSettings();
             if (event.target !== stationSearch) invalidate();
             if (moduleArea.contains(event.target)) {
                 clearToolPreview();
@@ -10028,13 +10492,13 @@ const KNOWN_VEHICLES = new Map([
 
             vehicleCard.badge.textContent =
                 complete
-                    ? 'Cache vorhanden'
+                    ? 'Daten vorhanden'
                     : vehicleCount
-                        ? 'Cache unvollständig'
+                        ? 'Daten unvollständig'
                         : 'Noch nicht geladen';
 
             vehicleCard.detail.textContent =
-                'Fahrzeug-API wird vor der Vorschau aktualisiert.';
+                'Die Fahrzeugdaten werden bei Bedarf vor der Vorschau aktualisiert.';
 
             if (complete) {
                 vehicleCard.fill.style.width =
@@ -10093,16 +10557,15 @@ const KNOWN_VEHICLES = new Map([
                 vehicleStatusType,
                 vehicleStatusTarget,
                 vehicleStatusKeep,
-                trailerType,
-                towType,
+
                 recruitType,
                 recruitMode,
-                recruitEducation,
+
                 recruitTarget,
                 recruitPoliceReserve,
                 recruitBepoReserve,
                 recruitSourceScope,
-                recruitExcludeSources,
+
                 shareCenter,
                 shareMode,
                 shareHospitals,
@@ -10176,15 +10639,11 @@ const KNOWN_VEHICLES = new Map([
                 `${fmt(centers.length)} Leitstellen verfügbar.`
             );
 
-            log(`v${VERSION}: Dynamische Arbeitsphasen aktiviert.`);
+            log(`LSS All in One v${VERSION} · bereit`);
 
             log(
-                'Leere Phasen springen sofort auf 100 %.'
-            );
-
-            log(
-                'Delays: 100 ms Aktionen · 20 ms Wachen · ' +
-                'Bestätigung 0/300/500 ms.'
+                `Pausen: ${ACTION_DELAY} ms je Aktion · ${BUILDING_DELAY} ms je Wache · ` +
+                `Bestätigung nach ${CONFIRM_DELAYS.join('/')} ms.`
             );
 
             setStatus('Bereit');
@@ -10248,34 +10707,25 @@ const KNOWN_VEHICLES = new Map([
                 font-size: 12px;
             }
             #nilspe-all-in-one .aio-config-body { padding-top: 12px; }
-            #nilspe-all-in-one .aio-source-grid {
-                display: grid;
-                grid-template-columns: repeat(auto-fit,minmax(210px,1fr));
-                gap: 4px 12px;
-                max-height: 260px;
-                overflow-y: auto;
-                padding: 8px;
-                border: 1px solid #8885;
-                border-radius: 5px;
+            #nilspe-all-in-one .aio-source-panel {
+                border: 1px solid #8885; border-radius: 5px; padding: 8px 10px;
             }
-            #nilspe-all-in-one .aio-source-item {
-                display: flex;
-                align-items: center;
-                gap: 8px;
-                min-width: 0;
-                padding: 3px 4px;
-                font-weight: normal;
-                margin: 0;
+            #nilspe-all-in-one .aio-source-panel summary { cursor: pointer; font-weight: 600; }
+            #nilspe-all-in-one .aio-source-panel .aio-row { align-items: center; margin: 6px 0; }
+            #nilspe-all-in-one .aio-source-panel input[type="search"] {
+                flex: 1 1 250px; width: auto; min-width: 0;
             }
-            #nilspe-all-in-one .aio-source-item span {
-                overflow: hidden;
-                text-overflow: ellipsis;
-                white-space: nowrap;
+            #nilspe-all-in-one .aio-source-panel label { margin: 0; }
+            #nilspe-all-in-one .aio-source-panel input[type="checkbox"] {
+                width: 16px !important; height: 16px !important; margin: 0; flex: none;
             }
-            #nilspe-all-in-one .aio-source-panel > input {
-                width: 100%;
-                margin-bottom: 8px;
-            }
+            #nilspe-all-in-one .aio-source-panel .aio-list { max-height: min(45vh, 390px); }
+            #nilspe-all-in-one .aio-source-panel tbody tr { cursor: pointer; }
+            #nilspe-all-in-one .aio-source-panel tbody td { white-space: normal; overflow-wrap: anywhere; }
+            #nilspe-all-in-one .aio-source-panel tbody td:nth-child(2) { min-width: 180px; }
+            #nilspe-all-in-one .aio-source-panel tbody tr:hover { background: #8883; }
+            #nilspe-all-in-one .aio-source-panel .aio-source-selected { background: #428bca35; }
+            #nilspe-all-in-one details.aio-source-panel .aio-source-selected { background: #d9534f35; }
             #nilspe-all-in-one [hidden] { display: none !important; }
             #nilspe-all-in-one .aio-header {
                 display: flex;
@@ -10372,6 +10822,8 @@ const KNOWN_VEHICLES = new Map([
                 gap: 8px;
                 margin: 10px 0;
             }
+            #nilspe-all-in-one .aio-trailer-table td { width: 50%; }
+            #nilspe-all-in-one .aio-trailer-table select { width: 100%; max-width: 420px; }
 
             #nilspe-all-in-one .aio-field {
                 display: flex;
@@ -10611,7 +11063,7 @@ const KNOWN_VEHICLES = new Map([
             }
             #nilspe-all-in-one .aio-module-log:empty { display: none; }
             #nilspe-all-in-one .aio-config-body .aio-source-panel { margin: 6px 0; }
-            #nilspe-all-in-one .aio-config-body .aio-source-grid { max-height: 220px; }
+
             #nilspe-all-in-one .aio-sharing-options {
                 width: 100%; max-width: 520px; margin: 10px 0 12px;
             }
@@ -10652,7 +11104,7 @@ const KNOWN_VEHICLES = new Map([
             #nilspe-all-in-one .aio-stats-sort {background:transparent!important;color:inherit!important;border:0!important;box-shadow:none!important;text-align:left;padding:0!important;font-size:12px;white-space:normal;}
             #nilspe-all-in-one .aio-stats-number {text-align:right;font-variant-numeric:tabular-nums;}
             #nilspe-all-in-one .aio-stats-center-box {margin:8px 0;}
-            #nilspe-all-in-one .aio-stats-center-box .aio-source-grid {max-height:200px;}
+
             #nilspe-all-in-one .aio-stats-table {min-width:600px;}
             #nilspe-all-in-one .aio-refit-editor {display:grid;gap:12px;margin:8px 0;}
             #nilspe-all-in-one .aio-refit-editor:empty {display:none;}
@@ -10963,6 +11415,34 @@ const KNOWN_VEHICLES = new Map([
             #nilspe-all-in-one .aio-module-eta[hidden] {
                 display: none;
             }
+
+            #nilspe-all-in-one .aio-schedule { margin: 14px 0; text-align:left; }
+                        #nilspe-all-in-one .aio-live-step {
+                            position:sticky; top:0; z-index:3; padding:11px 14px; border-radius:4px;
+                            background:#285f8e; color:white; font-weight:600; overflow-wrap:anywhere;
+                        }
+                        #nilspe-all-in-one .aio-plan-module {
+                            --plan-color:#888; margin:9px 0; padding:12px 14px;
+                            border:1px solid #8885; border-left:4px solid var(--plan-color); border-radius:5px;
+                        }
+                        #nilspe-all-in-one .aio-plan-module[data-state="running"] { --plan-color:#428bca; background:#428bca10; }
+                        #nilspe-all-in-one .aio-plan-module[data-state="done"] { --plan-color:#48a65a; }
+                        #nilspe-all-in-one .aio-plan-module[data-state="failed"] { --plan-color:#d9534f; background:#d9534f0e; }
+                        #nilspe-all-in-one .aio-plan-module[data-state="stopped"] { --plan-color:#cd8626; }
+                        #nilspe-all-in-one .aio-plan-head { display:flex; flex-wrap:wrap; gap:8px 18px; align-items:center; }
+                        #nilspe-all-in-one .aio-plan-head strong:first-child { margin-right:auto; }
+                        #nilspe-all-in-one .aio-plan-head strong:last-child { padding:2px 8px; border:1px solid var(--plan-color); border-radius:4px; }
+                        #nilspe-all-in-one .aio-plan-track { background:#8883; height:4px; margin-top:9px; }
+                        #nilspe-all-in-one .aio-plan-track div { height:100%; background:var(--plan-color); }
+                        #nilspe-all-in-one .aio-plan-demand > * { margin-top:6px; }
+                        #nilspe-all-in-one .aio-plan-details summary { cursor:pointer; padding:4px 6px; background:#8881; }
+                        #nilspe-all-in-one .aio-plan-details summary:hover { background:#8883; }
+                        #nilspe-all-in-one .aio-plan-scroll { max-height:320px; overflow:auto; }
+                        #nilspe-all-in-one .aio-plan-scroll td { overflow-wrap:anywhere; white-space:normal; }
+                        #nilspe-all-in-one .aio-plan-scroll th { color:white; }
+                        #nilspe-all-in-one .aio-plan-errors { margin-top:8px; }
+                        #nilspe-all-in-one .aio-plan-errors summary { background:#a93431; color:white; font-weight:600; }
+                        #nilspe-all-in-one .aio-plan-errors summary:hover { background:#912824; }
 
             @media (max-width: 1050px) {
                 #nilspe-all-in-one .aio-vehicle { grid-template-columns: minmax(140px,1fr) 75px 85px 85px minmax(120px,.7fr) 30px; }
