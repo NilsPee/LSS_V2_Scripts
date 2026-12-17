@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.27
+ // @version      0.6.0-beta.28
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.27';
+    const VERSION = '0.6.0-beta.28';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -10474,7 +10474,7 @@ const KNOWN_VEHICLES = new Map([
             }
             #nilspe-all-in-one .aio-trailer-table td { width: 50%; }
             #nilspe-all-in-one .aio-trailer-table select { width: 100%; max-width: 420px; }
-            #nilspe-all-in-one .aio-quick-table {
+
             #nilspe-all-in-one .aio-field {
                 display: flex;
                 flex-direction: column;
