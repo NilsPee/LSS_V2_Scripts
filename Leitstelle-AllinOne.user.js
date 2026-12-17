@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      1.0.2
+ // @version      1.0.3
  // @description  Wachen ausbauen, Fahrzeuge kaufen und Personal über mehrere Leitstellen hinweg verwalten.
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '1.0.2';
+    const VERSION = '1.0.3';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -8043,9 +8043,6 @@ const KNOWN_VEHICLES = new Map([
             })).filter(goal => goal.target > 0);
         }
 
-        const knownRecruitCourses = new Set(recruitCourses.flatMap(([, ...names]) =>
-            names.map(normalizeEducation)));
-
         class RecruitListError extends Error {}
 
         function recruitCount(plan) {
@@ -8056,7 +8053,7 @@ const KNOWN_VEHICLES = new Map([
             return plan?.issues?.length ? ' · Wegen Lesefehlern übersprungen: ' + plan.issues.length : '';
         }
 
-        async function recruitGroups(id, goals, source = false) {
+        async function recruitListData(id, goals) {
             const doc = await recruitPersonnelDoc(id);
             const table = doc.getElementById(`personal_table_${id}`) ??
                 (doc.querySelectorAll('table').length === 1 ? doc.querySelector('table') : null);
@@ -8068,49 +8065,58 @@ const KNOWN_VEHICLES = new Map([
                 const names = goal.key === 'untrained' ? [''] : recruitEducationAliases.get(goal.key);
                 for (const name of names) aliases.set(normalizeEducation(name), goal.key);
             }
-            const seen = new Set();
+            return { rows: table.querySelectorAll('tbody tr'), aliases, ids };
+        }
+
+        function recruitInput(cell) {
+            return cell.querySelector('input[type="checkbox"][value]') ??
+                cell.querySelector('input:not([type="hidden"])[value]');
+        }
+
+        async function recruitTargetStock(id, goals, verify = false) {
+            const { rows, aliases, ids } = await recruitListData(id, goals);
             const counts = new Map(goals.map(goal => [goal.key, 0]));
-            let withoutId = 0;
-            let unclear = 0;
+            const seen = new Set();
+            let total = 0;
             let line = 0;
-            for (const row of table.querySelectorAll('tbody tr')) {
+            for (const row of rows) {
                 line++;
                 const cells = row.querySelectorAll('td');
-                if (cells.length < 4) continue;
-                const person = cells[0].querySelector('input[type="checkbox"][value]') ??
-                    cells[0].querySelector('input:not([type="hidden"])[value]');
-                const education = normalizeEducation(cells[2].textContent);
-                const key = aliases.get(education);
-                const bound = Boolean(normalizeEducation(cells[3].textContent));
-                const status = normalizeEducation(cells[4]?.textContent);
-                const inVehicle = /^im fahrzeug(?:\s*:|$)/.test(status);
-                const available = !status || status === 'verfügbar';
-                if (!person || !/^\d+$/.test(person.value)) {
-                    // Belegte Fahrzeuge ändern den Bestand der Wache nicht.
-                    // Ohne ID niemals auswählen oder als Übernahme bestätigen.
-                    const named = normalizeEducation(cells[1].textContent);
-                    if (named && (inVehicle || status === 'verfügbar' ||
-                        (!person && knownRecruitCourses.has(education)))) {
-                        withoutId++;
-                        if (!source && key) counts.set(key, counts.get(key) + 1);
-                    } else if (!source) {
-                        unclear ||= line;
-                    }
-                    continue;
+                if (cells.length < 2) continue;
+                if (cells.length < 3 || !normalizeEducation(cells[1].textContent)) {
+                    throw new RecruitListError(`Wache ${id}: Personalzeile ${line} unvollständig.`);
                 }
-                if (seen.has(person.value)) continue;
-                seen.add(person.value);
-                if (key && (!source || (!person.disabled && !bound && available))) {
-                    counts.set(key, counts.get(key) + 1);
-                    ids.get(key).push(person.value);
-                }
-            }
+                // Für den Bedarf zählt jede Person der Zielwache, auch im Einsatz.
+                const key = aliases.get(normalizeEducation(cells[2].textContent));
+                total++;
+                if (key) counts.set(key, counts.get(key) + 1);
 
-            // Bei unklarem Bestand nur ein sicher erreichtes Soll anerkennen.
-            if (unclear && missingGoals(goals, { counts }).length) {
-                throw new RecruitListError(`Wache ${id}: Personalzeile ${unclear} ohne eindeutige ID. Bestand unklar.`);
+                // Nur beim Lauf die IDs für den Vorher-/Nachher-Vergleich sammeln.
+                if (!verify) continue;
+                const value = recruitInput(cells[0])?.value;
+                if (!value || !/^\d+$/.test(value) || seen.has(value)) continue;
+                seen.add(value);
+                if (key) ids.get(key).push(value);
             }
-            return { ids, counts, total: seen.size + (source ? 0 : withoutId), seen };
+            return { counts, total, ids, seen };
+        }
+
+        async function recruitSourcePool(id, goals) {
+            const { rows, aliases, ids } = await recruitListData(id, goals);
+            const seen = new Set();
+            for (const row of rows) {
+                const cells = row.querySelectorAll('td');
+                if (cells.length < 4) continue;
+                const person = recruitInput(cells[0]);
+                if (!person || !/^\d+$/.test(person.value) || seen.has(person.value)) continue;
+                seen.add(person.value);
+                const status = normalizeEducation(cells[4]?.textContent);
+                if (person.disabled || normalizeEducation(cells[3].textContent) ||
+                    (status && status !== 'verfügbar')) continue;
+                const key = aliases.get(normalizeEducation(cells[2].textContent));
+                if (key) ids.get(key).push(person.value);
+            }
+            return { ids, total: seen.size };
         }
 
         async function adoptPersonnel(targetId, chosen) {
@@ -8130,7 +8136,7 @@ const KNOWN_VEHICLES = new Map([
             const mixed = config.mode === 'mixed';
             const goals = mixed ? config.goals :
                 [{ key: 'untrained', label: 'Ohne Ausbildung', target: config.target }];
-            const before = await recruitGroups(target.id, goals);
+            const before = await recruitTargetStock(target.id, goals, true);
             // Ohne Ausbildung gilt die Gesamtstärke, im BePo-Mix die Stärke jeder Gruppe.
             const deficits = state => mixed ? missingGoals(goals, state) :
                 state.total < config.target ? [{ ...goals[0], target: config.target - state.total }] : [];
@@ -8152,7 +8158,7 @@ const KNOWN_VEHICLES = new Map([
                     if (!source.available) continue;
                     if (!pools.has(source.id)) {
                         try {
-                            const groups = await recruitGroups(source.id, goals, true);
+                            const groups = await recruitSourcePool(source.id, goals);
                             source.available = Math.max(0, Math.min(source.available,
                                 groups.total - source.reserve));
                             pools.set(source.id, groups.ids);
@@ -8191,7 +8197,7 @@ const KNOWN_VEHICLES = new Map([
                 for (const delay of CONFIRM_DELAYS) {
                     if (delay) await sleep(delay);
                     try {
-                        after = await recruitGroups(target.id, goals);
+                        after = await recruitTargetStock(target.id, goals, true);
                         const arrived = new Map();
                         for (const [key, ids] of after.ids) {
                             for (const id of ids) arrived.set(id, key);
@@ -8273,7 +8279,7 @@ const KNOWN_VEHICLES = new Map([
                     if (overallStopRequested && !previewScope) throw new Error('Vorschau angehalten.');
                     let counts;
                     try {
-                        counts = await recruitGroups(station.id, config.goals);
+                        counts = await recruitTargetStock(station.id, config.goals);
                     } catch (error) {
                         if (!(error instanceof RecruitListError)) throw error;
                         issues.push({ id: station.id, reason: error.message });
