@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.20
+ // @version      0.6.0-beta.23
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.20';
+    const VERSION = '0.6.0-beta.23';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -1229,9 +1229,27 @@ const KNOWN_VEHICLES = new Map([
 
         const lastModuleResults = new Map();
         let completionCleanup = null;
-        function showCompletion(title, done, errors, stopped = false) {
+        function completionModuleOk(item) {
+            return (item.status === 'done' || item.status === 'skipped') &&
+                !item.errors && item.done === item.total;
+        }
+
+        function completionModuleStatus(item) {
+            if (item.status === 'pending') return 'Nicht gestartet';
+            if (item.status === 'stopped') return 'Angehalten' +
+                (item.errors ? ` · ${fmt(item.errors)} Fehler` : '');
+            if (item.status === 'skipped') return 'Keine Änderungen erforderlich';
+            if (item.errors || item.status === 'failed') {
+                return item.errors ? `${fmt(item.errors)} Fehler` : 'Fehlgeschlagen';
+            }
+            return item.done === item.total ? 'Abgeschlossen' : 'Nicht vollständig';
+        }
+
+        function showCompletion(title, done, errors, stopped = false, modules = []) {
             if (suppressCompletion) return;
             completionCleanup?.();
+            const unsuccessful = errors > 0 || stopped ||
+                modules.some(item => !completionModuleOk(item));
             const overlay = el('div');
             overlay.id = 'aio-completion-notice';
             overlay.setAttribute('role', 'dialog');
@@ -1246,13 +1264,14 @@ const KNOWN_VEHICLES = new Map([
             Object.assign(card.style, {
                 boxSizing: 'border-box', width: 'min(520px, 100%)',
                 padding: '28px 32px', borderRadius: '10px',
-                border: `2px solid ${errors || stopped ? '#ff8b8b' : '#83e7a0'}`,
-                background: errors || stopped ? '#7d252b' : '#205d39',
+                border: `2px solid ${unsuccessful ? '#ff8b8b' : '#83e7a0'}`,
+                background: unsuccessful ? '#7d252b' : '#205d39',
+                maxHeight: 'calc(100vh - 40px)', overflowY: 'auto',
                 color: '#fff', textAlign: 'center',
                 boxShadow: '0 16px 48px rgba(0, 0, 0, 0.55)'
             });
             const heading = el('h2', '',
-                `${title} ${stopped ? 'angehalten' : errors
+                `${title} ${stopped ? 'angehalten' : unsuccessful
                     ? 'mit Fehlern beendet' : 'abgeschlossen'}`);
             Object.assign(heading.style, {
                 margin: '0 0 18px', fontSize: '24px', lineHeight: '1.3',
@@ -1280,7 +1299,40 @@ const KNOWN_VEHICLES = new Map([
             overlay.onclick = event => {
                 if (event.target === overlay) dismiss();
             };
-            card.append(heading, result, close);
+            card.append(heading, result);
+            if (modules.length) {
+                const list = el('div');
+                list.setAttribute('aria-label', 'Ergebnisse pro Modul');
+                Object.assign(list.style, {
+                    textAlign: 'left', margin: '0 0 24px',
+                    borderTop: '1px solid rgba(255,255,255,.35)'
+                });
+                for (const item of modules) {
+                    const row = el('div');
+                    Object.assign(row.style, {
+                        padding: '10px 0', borderBottom: '1px solid rgba(255,255,255,.25)'
+                    });
+                    const line = el('div');
+                    Object.assign(line.style, {
+                        display: 'flex', justifyContent: 'space-between',
+                        alignItems: 'baseline', gap: '12px', fontWeight: 'bold'
+                    });
+                    const name = el('span', '', item.title);
+                    const count = el('span', '', `${fmt(item.done)} / ${fmt(item.total)}`);
+                    count.style.whiteSpace = 'nowrap';
+                    line.append(name, count);
+                    const ok = completionModuleOk(item);
+                    const detail = el('div', '', `${ok ? '✓' : '✗'} ${completionModuleStatus(item)}`);
+                    Object.assign(detail.style, {
+                        marginTop: '3px', fontSize: '13px',
+                        color: ok ? '#b9f5c9' : '#ffd3d3'
+                    });
+                    row.append(line, detail);
+                    list.append(row);
+                }
+                card.append(list);
+            }
+            card.append(close);
             overlay.append(card);
             document.body.append(overlay);
             document.addEventListener('keydown', onKeyDown);
@@ -2693,6 +2745,7 @@ const KNOWN_VEHICLES = new Map([
             let next = 0;
             let done = 0;
             let errors = 0;
+            let successful = 0;
             quickStatus.textContent = `${changes.length} Leitstellen speichern …`;
             try {
                 await Promise.all(Array.from({ length: 3 }, async () => {
@@ -2723,6 +2776,7 @@ const KNOWN_VEHICLES = new Map([
                             record.originalActive = record.active.checked;
                             record.originalOwn = record.own.checked;
                             record.state.textContent = 'Gespeichert';
+                            successful++;
                         } catch (error) {
                             errors++;
                             record.state.textContent = `Speichern fehlgeschlagen: ` +
@@ -2754,7 +2808,7 @@ const KNOWN_VEHICLES = new Map([
                     : errors ? ` · ${errors} Fehler, siehe Tabelle`
                         : ' · abgeschlossen';
                 finishModule('Leitstellen-Einstellungen',
-                    Math.max(0, done - errors), errors, stopped);
+                    successful, errors, stopped);
             }
         };
 
@@ -5302,6 +5356,8 @@ const KNOWN_VEHICLES = new Map([
                 );
 
                 showPhaseCards([]);
+                lastCoreResult = { done: 0, errors: 0, stopped: false,
+                    fatal: false, noChanges: true };
 
                 return;
             }
@@ -5630,6 +5686,7 @@ const KNOWN_VEHICLES = new Map([
                             progressCards[id].errors), 0),
                     errors: failed,
                     stopped: cancelled,
+                    verificationFailed,
                     fatal: false
                 };
                 showCompletion(snapshot.scope === 'total'
@@ -5647,7 +5704,12 @@ const KNOWN_VEHICLES = new Map([
                     setStatus(`Ablauf fehlgeschlagen · ${runStep}`);
                 }
                 lastCoreResult = {
-                    done: 0, errors: 1, stopped: cancelled, fatal: true
+                    done: 0, errors: 1, stopped: cancelled, fatal: true,
+                    verificationFailed,
+                    errorPhase: PHASES.find(phase => phase.title === runStep)?.id ??
+                        ({ 'Personalzuweisung': 'crew',
+                            'Polizei-/BePo-Personal verschieben': 'recruit',
+                            'Fahrzeugkäufe bestätigen': 'vehicle' })[runStep] ?? null
                 };
             } finally {
                 cancelled = false;
@@ -6378,6 +6440,7 @@ const KNOWN_VEHICLES = new Map([
                 finishModule(toolTitles[kind], done, failed, cancelled);
             } catch (error) {
                 moduleError(toolTitles[kind], 'Ablauf', error, toolsStatus);
+                finishModule(toolTitles[kind], done, failed + 1, cancelled);
             } finally {
                 cancelled = false;
                 setBusy(false);
@@ -6639,6 +6702,7 @@ const KNOWN_VEHICLES = new Map([
             } catch (error) {
                 moduleError('Fahrzeuge löschen', 'Ablauf', error,
                     vehicleDeleteStatus);
+                finishModule('Fahrzeuge löschen', success, errors + 1, cancelled);
             } finally {
                 cancelled = false;
                 setBusy(false);
@@ -6867,6 +6931,7 @@ const KNOWN_VEHICLES = new Map([
             } catch (error) {
                 moduleError('Fahrzeugstatus', 'Ablauf', error,
                     vehicleStatusText);
+                finishModule('Fahrzeugstatus', success, errors + 1, cancelled);
             } finally {
                 cancelled = false;
                 setBusy(false);
@@ -7225,6 +7290,7 @@ const KNOWN_VEHICLES = new Map([
             } catch (error) {
                 moduleError('Anhänger zuweisen', 'Ablauf', error,
                     trailerStatus);
+                finishModule('Anhänger zuweisen', success, errors + 1, cancelled);
             } finally {
                 cancelled = false;
                 setBusy(false);
@@ -7751,7 +7817,12 @@ const KNOWN_VEHICLES = new Map([
             } catch (error) {
                 recruitStatus.textContent =
                     `Fehler Personalverschiebung · Ablauf: ${error.message}`;
-                finishPhase('recruit', cancelled);
+                // Bei einem Abbruch durch eine Ausnahme den echten Fortschritt erhalten.
+                finishPhase('recruit', true);
+                if (!cancelled) {
+                    progressCards.recruit.status = 'warning';
+                    paintPhase('recruit');
+                }
                 throw error;
             }
             return errors;
@@ -8099,6 +8170,7 @@ const KNOWN_VEHICLES = new Map([
                 finishModule('Freigaben', success, errors, cancelled);
             } catch (error) {
                 moduleError('Freigaben', 'Ablauf', error, shareStatus);
+                finishModule('Freigaben', success, errors + 1, cancelled);
             } finally {
                 cancelled = false;
                 setBusy(false);
@@ -8291,6 +8363,7 @@ const KNOWN_VEHICLES = new Map([
                     }
                     const module = manualModules.get(id);
                     await module.preview.onclick();
+                    if(id==='refit'&&!module.snapshot())throw new Error(refitStatus.textContent);
                     if (overallStopRequested) {
                         throw new Error('Vorschau angehalten.');
                     }
@@ -8300,8 +8373,7 @@ const KNOWN_VEHICLES = new Map([
                         manualStatus(id).textContent.trim()) ||
                         (id === 'quickSettings' && !/^0 Änderungen/.test(
                             quickStatus.textContent.trim())))) {
-                        throw new Error(`${module.title}: Vorschau fehlgeschlagen. ` +
-                            'Modulmeldung prüfen.');
+                        throw new Error(`${module.title}: ${manualStatus(id).textContent.trim() || 'Vorschau fehlgeschlagen.'}`);
                     }
                     manual.push({ id, title: module.title, count, ...(id==='refit'?{snapshot}: {}) });
                     log(`${module.title}: ${fmt(count)} offene Aufgaben.`);
@@ -8373,7 +8445,19 @@ const KNOWN_VEHICLES = new Map([
             startButton.disabled = true;
             let done = 0;
             let errors = 0;
-            const results = [];
+            const results = [
+                ...(plan.coreSnapshot?.phaseIds.map(id => ({
+                    id, title: PHASES.find(phase => phase.id === id)?.title ?? id,
+                    total: progressCards[id]?.total ?? 0, done: 0, errors: 0,
+                    status: 'pending'
+                })) ?? []),
+                ...plan.manual.map(item => ({
+                    id: item.id, title: item.title, total: item.count,
+                    done: 0, errors: 0, status: item.count ? 'pending' : 'skipped'
+                }))
+            ];
+            const resultById = new Map(results.map(item => [item.id, item]));
+            let activeResult = null;
             let activeProgress = null;
             let aborted = false;
             const startedAt = performance.now();
@@ -8411,34 +8495,68 @@ const KNOWN_VEHICLES = new Map([
                     } finally {
                         suppressCoreConfirm = false;
                     }
-                    done += lastCoreResult?.done ?? 0;
-                    errors += lastCoreResult?.errors ?? 0;
+                    const core = lastCoreResult;
+                    let coreErrors = 0;
+                    if (core) {
+                        for (const id of plan.coreSnapshot.phaseIds) {
+                            const row = resultById.get(id);
+                            const phase = progressCards[id];
+                            if (core.noChanges) {
+                                Object.assign(row, { total: 0, status: 'skipped' });
+                            } else if (phase.status !== 'pending') {
+                                Object.assign(row, {
+                                    total: phase.total,
+                                    done: Math.max(0, phase.done - phase.errors),
+                                    errors: phase.errors,
+                                    status: phase.status === 'warning' ? 'failed'
+                                        : phase.status === 'running' ? 'failed' : phase.status
+                                });
+                            }
+                            if (id === 'vehicle' && core.verificationFailed) {
+                                row.errors++;
+                                row.status = 'failed';
+                            }
+                            if (id === core.errorPhase && core.fatal) {
+                                row.errors++;
+                                row.status = 'failed';
+                            }
+                            done += row.done;
+                            coreErrors += row.errors;
+                        }
+                    }
+                    errors += Math.max(core?.errors ?? 1, coreErrors);
                     activeProgress = null;
                     updateTotalProgress();
-                    results.push({
-                        title: 'Kauf-/Personalphasen',
-                        done: lastCoreResult?.done ?? 0,
-                        errors: lastCoreResult?.errors ?? 0
-                    });
-                    if (lastCoreResult?.stopped) overallStopRequested = true;
-                    if (lastCoreResult?.fatal) {
-                        throw new Error('Kauf-/Personalphasen fehlgeschlagen. ' +
-                            'Weitere Module nicht gestartet.');
+                    if (core?.stopped) overallStopRequested = true;
+                    if (!core || core.fatal) {
+                        aborted = true;
+                        log('Kauf-/Personalphasen fehlgeschlagen. Weitere Module nicht gestartet.');
                     }
                 }
                 for (const item of plan.manual) {
-                    if (overallStopRequested) break;
+                    if (overallStopRequested || aborted) break;
                     if (!item.count) continue;
+                    activeResult = resultById.get(item.id);
                     const module = manualModules.get(item.id);
                     if(item.id==='refit')refitPlan=item.snapshot;
                     else await module.preview.onclick();
+                    if (overallStopRequested) {
+                        activeResult = null;
+                        break;
+                    }
                     const fresh = module.snapshot();
                     if (!fresh) {
                         log(`FEHLER ${module.title}: Vorschau vor Start ` +
                             'nicht mehr verfügbar. Modul übersprungen.');
                         errors++;
-                        results.push({ title: module.title,
-                            done: 0, errors: 1 });
+                        Object.assign(activeResult, { errors: 1, status: 'failed' });
+                        activeResult = null;
+                        continue;
+                    }
+                    activeResult.total = module.count(fresh);
+                    if (!activeResult.total) {
+                        activeResult.status = 'skipped';
+                        activeResult = null;
                         continue;
                     }
                     lastModuleResults.delete(module.title);
@@ -8457,24 +8575,33 @@ const KNOWN_VEHICLES = new Map([
                     if (!result) {
                         errors++;
                         log(`FEHLER ${module.title}: Ablauf nicht abgeschlossen.`);
-                        results.push({ title: module.title,
-                            done: 0, errors: 1 });
+                        Object.assign(activeResult, { errors: 1, status: 'failed' });
+                        activeResult = null;
                         continue;
                     }
                     done += result.done;
                     errors += result.errors;
                     updateTotalProgress();
-                    results.push({ title: module.title,
-                        done: result.done, errors: result.errors });
+                    Object.assign(activeResult, {
+                        done: result.done, errors: result.errors,
+                        status: result.stopped ? 'stopped'
+                            : result.errors ? 'failed' : 'done'
+                    });
+                    activeResult = null;
                     if (result.stopped) {
                         overallStopRequested = true;
                     }
                 }
                 planText.textContent = overallStopRequested ? 'Angehalten'
-                    : errors ? 'Abgeschlossen mit Fehlern' : 'Abgeschlossen';
+                    : errors || results.some(item => !completionModuleOk(item))
+                        ? 'Abgeschlossen mit Fehlern' : 'Abgeschlossen';
             } catch (error) {
                 aborted = true;
                 errors++;
+                if (activeResult) {
+                    activeResult.errors++;
+                    activeResult.status = 'failed';
+                }
                 moduleError('Gesamtlauf', 'Ausführung', error, planText);
             } finally {
                 clearInterval(progressTimer);
@@ -8488,8 +8615,8 @@ const KNOWN_VEHICLES = new Map([
                 }
                 log('\n--- Gesamtlauf: Ergebnis ---');
                 for (const result of results) {
-                    log(`${result.title}: ${fmt(result.done)} erfolgreich, ` +
-                        `${fmt(result.errors)} Fehler`);
+                    log(`${result.title}: ${fmt(result.done)} / ${fmt(result.total)} erfolgreich · ` +
+                        completionModuleStatus(result));
                 }
                 log(`Module: ${fmt(results.length)}`);
                 log(`Erfolgreich: ${fmt(done)}`);
@@ -8499,7 +8626,7 @@ const KNOWN_VEHICLES = new Map([
                 orchestrating = false;
                 totalPlan = null;
                 startButton.disabled = true;
-                showCompletion('Gesamtlauf', done, errors, overallStopRequested);
+                showCompletion('Gesamtlauf', done, errors, overallStopRequested, results);
             }
         };
 
@@ -8971,9 +9098,10 @@ const KNOWN_VEHICLES = new Map([
         const refitTarget=input('number','1');refitTarget.value='1';refitTarget.min='1';
         const refitLoad=button('Umrüstoptionen laden');
         const refitEditor=el('div','aio-refit-editor');
-        const refitName=input('text','Name der neuen Umrüstung');
+        const refitName=input('text','Pflichtfeld – mindestens 2 Zeichen');
+        refitName.minLength=2;
         const refitReusable=input('checkbox');
-        const refitNewOptions=row(field('Name der Umrüstung',refitName),field('Als Spielvorlage speichern',refitReusable));
+        const refitNewOptions=row(field('Name der Umrüstung *',refitName),field('Als Spielvorlage speichern',refitReusable));
         refitNewOptions.hidden=true;
         let refitLimits=new Map(),refitInputs=new Map(),refitLoadedType='';
         const refitPreview=button('Vorschau');
@@ -9131,7 +9259,8 @@ const KNOWN_VEHICLES = new Map([
                 const stations=selectedToolBuildings();if(!stations.length)throw Error('Wachen auswählen.');
                 await refitReadVehicleCache();
                 const custom=template==='custom';
-                if(custom&&(refitLoadedType!==refitType.value||!refitInputs.size||refitName.value.trim().length<2))throw Error('Umrüstoptionen laden und Namen (mindestens 2 Zeichen) eingeben.');
+                if(custom&&refitName.value.trim().length<2)throw Error('Bitte einen Namen für die Umrüstung eingeben (mindestens 2 Zeichen).');
+                if(custom&&(refitLoadedType!==refitType.value||!refitInputs.size))throw Error('Bitte zuerst die Umrüstoptionen für den gewählten Fahrzeugtyp laden.');
                 const values=custom?Object.fromEntries([...refitInputs].map(([k,v])=>{
                     const n=Number(v.value),l=refitLimits.get(k);
                     if(v.value===''||!Number.isSafeInteger(n)||n<l.min||n>l.max||(n!==l.value&&(n-l.min)%l.step!==0))throw Error('Ungültiger Zielwert: '+l.label);
@@ -9159,7 +9288,7 @@ const KNOWN_VEHICLES = new Map([
                 refitPlan={signature:refitSignature(),time:Date.now(),template,type,target,values,tasks,custom,name:refitName.value.trim(),reusable:custom&&refitReusable.checked};
                 refitStatus.textContent=fmt(tasks.length)+' Umrüstungen · '+fmt(complete)+' fertig · '+fmt(runningCount)+' laufend (vorsorglich angerechnet) · '+fmt(blocked)+' unklare Wachen/Fahrzeuge';
                 refitLog.textContent=Object.entries(values).map(([k,v])=>({cabin_size:'Kabine',water_tank_capacity:'Wassertank',pump_capacity:'Pumpe',foam_capacity:'Schaummittel'}[k])+': '+fmt(v)).join(' · ')+'\n'+tasks.slice(0,100).map(t=>buildingLabel(t.building)+' · Fahrzeug '+t.id).join('\n')+(tasks.length>100?'\nWeitere '+(tasks.length-100)+' Aufgaben':'');
-            }catch(e){clearRefit();refitStatus.textContent='Fehler: '+e.message;}finally{setBusy(false);}
+            }catch(e){clearRefit();moduleError('Fahrzeugumrüstung','Vorschau',e,refitStatus);refitLog.textContent='Fehler: '+e.message;}finally{setBusy(false);}
         };
         refitRun.onclick=async()=>{
             if(busy||!refitPlan)return;
