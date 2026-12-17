@@ -2,8 +2,8 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      1.0.0-rc.3
- // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
+ // @version      1.0.0
+ // @description  Wachen ausbauen, Fahrzeuge kaufen und Personal über mehrere Leitstellen hinweg verwalten.
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
  // @match        https://leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '1.0.0-rc.3';
+    const VERSION = '1.0.0';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -1391,7 +1391,7 @@ const KNOWN_VEHICLES = new Map([
             el(
                 'p',
                 'aio-muted',
-                'Leitstellenübergreifende Verwaltung'
+                'Wachen, Fahrzeuge und Personal verwalten'
             )
         );
 
@@ -1427,7 +1427,7 @@ const KNOWN_VEHICLES = new Map([
             'Fahrzeug-API aktualisieren'
         );
         const rebuildBuildingCache = button('Gebäude komplett neu laden');
-        rebuildBuildingCache.title = 'Vollabruf bei fehlenden oder veralteten Gebäudedaten';
+        rebuildBuildingCache.title = 'Lädt alle Gebäudedaten neu. Nutze das, wenn nach der Aktualisierung noch Wachen oder Erweiterungen fehlen.';
 
         const previewButton = button(
             'Vorschau erstellen',
@@ -2136,14 +2136,14 @@ const KNOWN_VEHICLES = new Map([
             card.badge.textContent =
                 changed
                     ? 'Synchronisiert'
-                    : 'Cache geladen';
+                    : 'Gespeicherte Daten geladen';
 
             card.badge.className =
                 'aio-api-badge success';
 
             card.detail.textContent =
                 changed
-                    ? 'API-v2-Abgleich abgeschlossen.'
+                    ? 'Daten aktualisiert.'
                     : 'Gespeicherte Daten übernommen.';
 
             card.bar.classList.remove('running');
@@ -2591,10 +2591,10 @@ const KNOWN_VEHICLES = new Map([
         const quickSaveAll = button('Änderungen speichern', 'success');
         const quickActiveOn = button('Alle deaktivieren');
         const quickActiveOff = button('Alle aktivieren');
-        const quickOwnOn = button('Eigener Bereich: alle an');
-        const quickOwnOff = button('Eigener Bereich: alle aus');
+        const quickOwnOn = button('Eigener Einsatzbereich: alle an');
+        const quickOwnOff = button('Eigener Einsatzbereich: alle aus');
         const quickStatus = el('p', 'aio-muted',
-            'Einstellungen laden, dann Häkchen ändern und speichern.');
+            'Klicke zuerst auf „Alle Einstellungen laden“.');
         const quickTableBody = el('tbody');
         const quickTable = el('table', 'aio-quick-table');
         const quickScroll = el('div', 'aio-list aio-quick-scroll');
@@ -2619,7 +2619,7 @@ const KNOWN_VEHICLES = new Map([
         quickProgress.append(quickFill);
         quickPage.append(
             panel('Leitstellen-Einstellungen',
-                'Alle Leitstellen unabhängig von der Auswahl bearbeiten. ' +
+                'Hier kannst du alle Leitstellen bearbeiten, auch die nicht ausgewählten. ' +
                 'Nur geänderte Werte werden gespeichert.'),
             quickSearch,
             row(quickLoadAll, quickPreview, quickSaveAll),
@@ -2959,7 +2959,7 @@ const KNOWN_VEHICLES = new Map([
 
         const stationPanel = panel(
             'Wachen auswählen',
-            'Jeweils 100 Wachen werden angezeigt.'
+            '100 Wachen pro Seite.'
         );
 
         const stationSearch = input(
@@ -3144,7 +3144,7 @@ const KNOWN_VEHICLES = new Map([
 
         extensionsPage.append(panel(
             'Erweiterungen',
-            'Fehlende Erweiterungen kaufen oder Status ändern.'
+            'Hake die Erweiterungen an, die du kaufen möchtest. Ob sie aktiv sein sollen, legst du daneben fest.'
         ));
 
         const extensionList = el('div', 'aio-compact-list');
@@ -3350,7 +3350,7 @@ const KNOWN_VEHICLES = new Map([
 
         vehiclesPage.append(panel(
             'Fahrzeuge & Personal',
-            'Feste Anzahl pro Wache. Leere Felder bleiben unverändert.'
+            'Der Sollbestand gilt je Wache und Fahrzeugtyp. Gekauft wird nur, was fehlt. Leere Felder bleiben unverändert.'
         ));
 
         const vehicleList = el('div','aio-compact-list');
@@ -3405,7 +3405,7 @@ const KNOWN_VEHICLES = new Map([
                 vehicleCatalogCache.set(type,options);
                 if (Number(buildingType.value)===type) { populateVehicleCatalog(); vehicleSearch.oninput(); }
             } catch (error) {
-                if (Number(buildingType.value)===type) vehicleCatalogStatus.textContent = 'Bekannte Fahrzeugtypen (Live-Ergänzung fehlgeschlagen)';
+                if (Number(buildingType.value)===type) vehicleCatalogStatus.textContent = 'Fahrzeugmarkt konnte nicht geladen werden. Die Liste zeigt die bekannten Fahrzeugtypen.';
             }
         }
 
@@ -3546,9 +3546,9 @@ const KNOWN_VEHICLES = new Map([
         const centralLoad = button('Gespeicherte Einstellungen laden');
         const centralTypeLabel = el('p', 'aio-muted');
         templatesPage.prepend(panel('Zentrale Einstellungen je Gebäudetyp',
-            'Gebäudetyp unter Wachen auswählen, Ausbau, Erweiterungen und Fahrzeug-Sollwerte in den jeweiligen Modulen bearbeiten und hier speichern.'),
+            'Wähle unter „Einstellungen“ den Gebäudetyp und lege dort Ausbaustufe, Erweiterungen und Fahrzeugbestand fest.'),
             centralTypeLabel, row(field('Namenspräfix', centralPrefix),
-            field('Personal-Soll', centralStaff), field('Automatische Werbung', centralHiring)), row(centralSave, centralLoad));
+            field('Soll-Personal', centralStaff), field('Automatische Werbung', centralHiring)), row(centralSave, centralLoad));
         function applyCentralSettings() {
             const type = buildingType.value;
             const cfg = centralSettings[type];
@@ -3848,7 +3848,7 @@ const KNOWN_VEHICLES = new Map([
 
         runPage.append(panel(
             'Gesamtlauf',
-            'Nur ausdrücklich hinzugefügte Module werden ausgeführt.'
+            'Mit „Gesamtvorschau“ prüfst du die Aufträge. Erst „Gesamtlauf starten“ führt sie aus.'
         ));
         const queuedModulesText = el('p', 'aio-muted', 'Noch keine Module hinzugefügt.');
         const totalProgressText = el('p', 'aio-muted');
@@ -3926,8 +3926,8 @@ const KNOWN_VEHICLES = new Map([
                 : pages.get('vehicles');
             target.append(panel(title,
                 id === 'max' || id === 'crew'
-                    ? 'Nur Fahrzeuge mit abweichendem Sollwert.'
-                    : 'Nur noch offene Änderungen.'),
+                    ? 'Die Vorgabe gilt je Fahrzeug.'
+                    : 'Die Vorschau zeigt, wo noch etwas zu tun ist.'),
                 row(preview, run, add), feedback);
         }
 
@@ -4121,7 +4121,7 @@ const KNOWN_VEHICLES = new Map([
             moduleList.replaceChildren();
             issueList.replaceChildren();
             schedule.hidden = false;
-            liveStep.textContent = 'Bedarf laut Vorschau · Zeilen aufklappen für einzelne Wachen. Fortschritt zeigt erfolgreiche Aufgaben.';
+            liveStep.textContent = 'Klappe eine Zeile auf, um die betroffenen Wachen zu sehen. Oben im Modul siehst du, wie viele Aufträge erfolgreich waren.';
             const core = plan.coreSnapshot;
             function add(id, title, unit, total, snapshot) {
                 const node = el('section', 'aio-plan-module');
@@ -4142,7 +4142,7 @@ const KNOWN_VEHICLES = new Map([
                 const later = core?.phaseIds.includes('vehicle') && (['trailer','vehicleStatus'].includes(id) ||
                     (['crew','max'].includes(id) && core.jobs.some(j =>
                         j.personnelAfterPurchase.some(rule => rule[id] != null))));
-                if (later) demand.append(el('div', 'aio-muted', 'Endgültiger Umfang nach Kaufbestätigung'));
+                if (later) demand.append(el('div', 'aio-muted', 'Nach dem Fahrzeugkauf wird die Anzahl neu berechnet.'));
                 paintBoard({ id, total, done: 0, status: total || later ? 'pending' : 'skipped' });
             }
             for (const p of PHASES) if (queuedCorePhases.has(p.id) || (p.id === 'recruit' && recruitEnabled.checked))
@@ -4736,7 +4736,7 @@ const KNOWN_VEHICLES = new Map([
                 }
 
                 log(
-                    '--- Soll-Ist-Ausführungsplan ---'
+                    '--- Offene Aufträge je Wache ---'
                 );
 
                 const jobs = [];
@@ -4829,9 +4829,9 @@ const KNOWN_VEHICLES = new Map([
                     if (template && !matching) {
                         recruitSkippedReason =
                             'Personalverschiebung nicht eingeplant: ' +
-                            `Unter „Personal“ sind ${recruitType.selectedOptions[0]
+                            `Als Ziel sind ${recruitType.selectedOptions[0]
                                 ?.textContent ?? 'andere Zielwachen'} eingestellt, ` +
-                            'unter „Gebäude“ ist keine passende Wache ' +
+                            'unter „Einstellungen“ ist keine passende Wache ' +
                             'ausgewählt. Andere Phasen bleiben erhalten.';
                         recruitStatus.textContent = recruitSkippedReason;
                         log(`HINWEIS ${recruitSkippedReason}`);
@@ -4879,8 +4879,8 @@ const KNOWN_VEHICLES = new Map([
                 );
 
                 if (template) {
-                    log(`${recruitment ? 'Kernaufgaben bereits erledigt' :
-                        'Vollständig fertig'}: ${fmt(skipped)}`);
+                    log(`${recruitment ? 'Wachen ohne offene Bau- oder Fahrzeugaufträge' :
+                        'Wachen ohne offene Aufträge'}: ${fmt(skipped)}`);
                     log(`${fmt(phaseOneSkipped)} Wachen ohne Gebäude- ` +
                         'oder Kaufaktionen.');
                 }
@@ -4949,9 +4949,9 @@ const KNOWN_VEHICLES = new Map([
 
                 planText.textContent = phaseSummary.length
                     ? (template
-                        ? `${fmt(skipped)} Wachen ohne Kernaufgaben · `
+                        ? `${fmt(skipped)} Wachen ohne offene Bau- oder Fahrzeugaufträge · `
                         : '') + phaseSummary.join(' · ')
-                    : 'Alle ausgewählten Wachen sind bereits fertig.';
+                    : 'An den ausgewählten Wachen ist nichts mehr zu tun.';
 
                 if (recruitSkippedReason) {
                     planText.textContent += ` · ${recruitSkippedReason}`;
@@ -5039,7 +5039,7 @@ const KNOWN_VEHICLES = new Map([
             let liveBefore = await liveBuilding(id);
 
             if (!Array.isArray(liveBefore.extensions)) {
-                throw new Error('Live-Erweiterungsbestand unbekannt.');
+                throw new Error('Die Erweiterungen dieser Wache konnten nicht geladen werden.');
             }
 
             const buyRules = [
@@ -5078,7 +5078,7 @@ const KNOWN_VEHICLES = new Map([
                 check();
 
                 if (extension(liveBefore, rule.type)) {
-                    log(`  ${rule.name}: bereits vorhanden (Live-API)`);
+                    log(`  ${rule.name}: bereits an der Wache vorhanden`);
                     continue;
                 }
 
@@ -5106,8 +5106,8 @@ const KNOWN_VEHICLES = new Map([
 
                     throw new Error(
                         `${rule.name} (Typ-ID ${rule.type}): weder im ` +
-                        'Live-Bestand noch als Kaufangebot gefunden. ' +
-                        `Live-IDs: ${liveTypes || 'keine'}`
+                        'Bestand noch im Kaufmenü gefunden. ' +
+                        `Vorhandene Erweiterungs-IDs: ${liveTypes || 'keine'}`
                     );
                 }
 
@@ -5685,7 +5685,7 @@ const KNOWN_VEHICLES = new Map([
 
             if (!snapshot.jobs.length && !snapshot.recruitment?.targets.length) {
                 log(
-                    'Alle ausgewählten Wachen sind bereits fertig.'
+                    'An den ausgewählten Wachen ist nichts mehr zu tun.'
                 );
 
                 setStatus(
@@ -5715,7 +5715,7 @@ const KNOWN_VEHICLES = new Map([
             });
 
             if (!suppressCoreConfirm && !window.confirm(
-                `${snapshot.jobs.length} Wachen mit Kernaufgaben` +
+                `${snapshot.jobs.length} Wachen mit Bau- oder Fahrzeugaufträgen` +
                 (snapshot.recruitment
                     ? `, ${snapshot.recruitment.targets.length} Personal-Zielwachen`
                     : '') + '.\n\n' +
@@ -5744,7 +5744,7 @@ const KNOWN_VEHICLES = new Map([
             let failed = 0;
             let verificationFailed = false;
             let runStarted = false;
-            let runStep = 'Ablauf-Sperre prüfen';
+            let runStep = 'Prüfen, ob schon ein Lauf aktiv ist';
 
             try {
                 if (!navigator.locks?.request) {
@@ -6113,8 +6113,8 @@ const KNOWN_VEHICLES = new Map([
         const buildingToolsPage = pages.get('buildingTools');
         const toolsIntro = panel(
             'Wachen-Aktionen',
-            'Gilt nur für die im Tab Gebäude ausgewählten Wachen. ' +
-            'Jede Aktion wird zunächst als Vorschau angezeigt.'
+            'Wähle die Wachen unter „Einstellungen“ aus. ' +
+            'Prüfe vor dem Start die Vorschau.'
         );
         const toolsTargetCenter = select([
             ['', 'Ziel-Leitstelle wählen']
@@ -6130,7 +6130,7 @@ const KNOWN_VEHICLES = new Map([
         const toolsStaffTarget = input('number', 'Soll-Personal');
         const toolsAutomatic = input('checkbox');
         const toolsStaffPreview = button('Wachenpersonal: Vorschau');
-        const toolsStaffRun = button('Personal-Soll setzen', 'primary');
+        const toolsStaffRun = button('Soll-Personal festlegen', 'primary');
         const toolsActivatePreview = button('Aktivieren: Vorschau');
         const toolsActivateRun = button('Wachen aktivieren', 'primary');
         const toolsDeactivatePreview = button('Deaktivieren: Vorschau');
@@ -6149,7 +6149,7 @@ const KNOWN_VEHICLES = new Map([
 
         buildingToolsPage.append(
             toolsIntro,
-            panel('Verschieben', 'Zuordnung zur Ziel-Leitstelle ändern.'),
+            panel('Verschieben', 'Ohne Namensfilter verschiebst du die ausgewählten Wachen. Mit Filter verschiebst du alle Treffer in den gewählten Leitstellen, auch bei anderen Gebäudetypen.'),
             row(
                 field('Ziel-Leitstelle', toolsTargetCenter),
                 field('Namensfilter (leer: ausgewählte Wachen)', toolsMoveName),
@@ -6157,7 +6157,7 @@ const KNOWN_VEHICLES = new Map([
                 toolsMoveRun
             ),
             panel('Umbenennen',
-                'Name mit fortlaufender Nummer; Reihenfolge nach Gebäude-ID.'
+                'Die Wachen werden nach Gebäude-ID sortiert und ab der Startnummer durchnummeriert.'
             ),
             row(
                 field('Orts-/Namenszusatz', toolsName),
@@ -6167,7 +6167,7 @@ const KNOWN_VEHICLES = new Map([
                 toolsRenameRun
             ),
             panel('Wachenpersonal',
-                'Soll-Personal setzen und bei Bedarf automatische Werbung starten.'
+                'Lege fest, wie viel Personal jede Wache haben soll. Bei Bedarf kannst du gleichzeitig die automatische Werbung starten.'
             ),
             row(
                 field('Soll-Personal', toolsStaffTarget),
@@ -6185,7 +6185,7 @@ const KNOWN_VEHICLES = new Map([
                 toolsDeactivateRun
             ),
             panel('Löschen',
-                'Unwiderruflich. Nur nach erneuter Prüfung der Vorschau.'
+                'Prüfe die Liste vor dem Start. Gelöschte Wachen lassen sich nicht wiederherstellen.'
             ),
             row(
                 field('Ab Wache Nr.', toolsDeleteStart),
@@ -6401,7 +6401,7 @@ const KNOWN_VEHICLES = new Map([
                 : selectedToolBuildings();
 
             if (!chosen.length) {
-                throw new Error('Im Tab Gebäude erst Wachen auswählen.');
+                throw new Error('Wähle unter „Einstellungen“ zuerst die Wachen aus.');
             }
 
             if (kind === 'move') {
@@ -6427,7 +6427,7 @@ const KNOWN_VEHICLES = new Map([
 
                 if (!Number.isSafeInteger(start) || start < 0 ||
                     !Number.isSafeInteger(digits) || digits < 1 || digits > 8) {
-                    throw new Error('Namensstamm, Startnummer und Stellen prüfen.');
+                    throw new Error('Die Startnummer muss mindestens 0 sein. Wähle 1 bis 8 Stellen.');
                 }
 
                 const counters = new Map();
@@ -6872,7 +6872,7 @@ const KNOWN_VEHICLES = new Map([
         vehicleDeleteProgress.append(vehicleDeleteFill);
         vehicleToolsPage.append(
             panel('Fahrzeuge löschen',
-                'Löscht Fahrzeuge der ausgewählten Wachen. Unwiderruflich.'
+                '„Pro Wache behalten“ gibt an, wie viele Fahrzeuge dieses Typs bleiben. Die übrigen werden an den betroffenen Wachen endgültig gelöscht.'
             ),
             row(
                 field('Fahrzeugtyp', vehicleDeleteType),
@@ -6902,13 +6902,13 @@ const KNOWN_VEHICLES = new Map([
 
             if (!Number.isSafeInteger(keep) || keep < 0 ||
                 !Number.isSafeInteger(every) || every < 1) {
-                throw new Error('Anzahl pro Wache und Wachenabstand prüfen.');
+                throw new Error('Prüfe die Felder „Pro Wache behalten“ und „Jede n-te Wache“.');
             }
 
             const stations = selectedToolBuildings();
 
             if (!stations.length) {
-                throw new Error('Im Tab Gebäude erst Wachen auswählen.');
+                throw new Error('Wähle unter „Einstellungen“ zuerst die Wachen aus.');
             }
 
             return stations
@@ -7121,13 +7121,13 @@ const KNOWN_VEHICLES = new Map([
         vehicleStatusProgress.append(vehicleStatusFill);
         vehicleToolsPage.append(
             panel('Fahrzeugstatus 2/6',
-                'Setzt Status 2 oder 6. Bei Status 6 können pro Wache ' +
-                'Fahrzeuge in Status 2 bleiben.'
+                'Mit Status 2 holst du Fahrzeuge aus Status 6 zurück. Beim Wechsel in Status 6 kannst du ' +
+                'je Wache Fahrzeuge ausnehmen.'
             ),
             row(
                 field('Fahrzeugtyp', vehicleStatusType),
                 field('Zielstatus', vehicleStatusTarget),
-                field('Pro Wache in 2 behalten', vehicleStatusKeep)
+                field('Bei Status 6 je Wache ausnehmen', vehicleStatusKeep)
             ),
             row(vehicleStatusPreview, vehicleStatusRun),
             vehicleStatusText,
@@ -7163,7 +7163,7 @@ const KNOWN_VEHICLES = new Map([
             const stations = selectedToolBuildings();
 
             if (!stations.length) {
-                throw new Error('Im Tab Gebäude erst Wachen auswählen.');
+                throw new Error('Wähle unter „Einstellungen“ zuerst die Wachen aus.');
             }
 
             const all = stations.flatMap(building => vehiclesOf(building.id, type));
@@ -7343,7 +7343,7 @@ const KNOWN_VEHICLES = new Map([
         trailerTable.append(trailerHead, trailerBody);
         const trailerPreview = button('Vorschau');
         const trailerRun = button('Anhänger zuweisen', 'primary');
-        const trailerStatus = el('p', '', 'Noch keine Prüfung.');
+        const trailerStatus = el('p', '', 'Noch keine Vorschau.');
         const trailerList = el('pre', 'aio-log');
         const trailerProgress = el('div', 'aio-preview-progress');
         const trailerFill = el('div', 'aio-preview-fill');
@@ -7427,7 +7427,7 @@ const KNOWN_VEHICLES = new Map([
         trailerProgress.append(trailerFill);
         trailerPage.append(
             panel('Anhänger zuweisen',
-                'Nur ausgewählte Typen werden bearbeitet. Jedes Zugfahrzeug wird höchstens einmal vergeben.'),
+                'Wähle neben jedem Anhänger das passende Zugfahrzeug. „Unverändert“ lässt die Zuordnung bestehen. Jedes Zugfahrzeug wird nur einmal vergeben.'),
             trailerTable,
             row(trailerPreview, trailerRun),
             trailerStatus,
@@ -7609,7 +7609,7 @@ const KNOWN_VEHICLES = new Map([
 
             try {
                 if (trailerSignature(result) !== snapshot) {
-                    throw new Error('Auswahl geändert – neue Prüfung starten.');
+                    throw new Error('Die Auswahl hat sich geändert. Erstelle eine neue Vorschau.');
                 }
 
                 for (const item of result.blocked) {
@@ -7733,8 +7733,8 @@ const KNOWN_VEHICLES = new Map([
         const recruitGoalRows = row(...['untrained', ...recruitCourses.map(([key]) => key)]
             .map(key => field(recruitGoals.get(key).label, recruitGoals.get(key).node)));
         const recruitGoalNote = el('p', 'aio-muted',
-            'Soll je Zielwache. Leer oder 0 lässt die Gruppe unverändert. ' +
-            'Vorhandenes Personal zählt je Gruppe. Die Mindestbestände gelten gemeinsam.');
+            'Trage je Ausbildung die gewünschte Gesamtzahl pro Wache ein. ' +
+            'Vorhandenes Personal zählt mit. Lass das Feld leer oder auf 0, wenn du für diese Gruppe niemanden verschieben möchtest.');
         function syncRecruitFields() {
             const bepo = recruitType.value === '11';
             if (!bepo) recruitMode.value = 'untrained';
@@ -7901,11 +7901,11 @@ const KNOWN_VEHICLES = new Map([
             }
             excludeStations.update(stations);
             sourceHint.textContent = ({
-                all: 'Alle passenden Wachen, auch ohne Leitstelle.',
-                selected: 'Nur Wachen der im Tab „Leitstellen“ gewählten Leitstellen.',
-                custom: 'Nur Wachen der unten ausgewählten Leitstellen.'
-            })[scope] + ' Zielwachen und Ausschlüsse haben Vorrang. ' +
-                fmt(available) + ' mögliche Quellwachen vor Reserveprüfung.';
+                all: 'Auch Wachen ohne Leitstelle können Personal abgeben.',
+                selected: 'Als Quellen gelten die gleichen Leitstellen wie für die Zielwachen.',
+                custom: 'Wähle unten aus, welche Leitstellen Personal abgeben dürfen.'
+            })[scope] + ' Zielwachen und ausgeschlossene Wachen geben kein Personal ab. ' +
+                fmt(available) + ' mögliche Quellwachen. Das Mindestpersonal wird beim Verschieben geprüft.';
         }
         recruitSourceScope.addEventListener('change', drawSourceCenters);
         const recruitEnabled = input('checkbox');
@@ -7943,7 +7943,7 @@ const KNOWN_VEHICLES = new Map([
 
         recruitersPage.append(
             panel('Personal auf Polizei- oder BePo-Wachen verschieben',
-                'Die Zielzahl gilt je Wache. Bereits ausgewählte Zielwachen geben kein Personal ab.'
+                'Jede ausgewählte Wache erhält nur das fehlende Personal. Zielwachen geben niemanden ab. Das Mindestpersonal bleibt an der Quellwache.'
             ),
             row(
                 field('Zielwachen', recruitType),
@@ -8184,7 +8184,7 @@ const KNOWN_VEHICLES = new Map([
                 throw new Error(
                     `${recruitType.selectedOptions[0]?.textContent ??
                         'Zielwachen'} eingestellt, aber keine passende ` +
-                    'Wache im Tab Gebäude ausgewählt.'
+                    'Wache unter „Einstellungen“ ausgewählt.'
                 );
             }
 
@@ -8258,7 +8258,7 @@ const KNOWN_VEHICLES = new Map([
             recruitStatus.textContent =
                 `${targets.length} Zielwachen offen · ${alreadyComplete} ` +
                 'bereits bei Soll laut Gebäude-API. Offene Wachen werden ' +
-                'beim Start live geprüft.';
+                'beim Start erneut geprüft.';
             return {
                 config,
                 targets,
@@ -8922,18 +8922,18 @@ const KNOWN_VEHICLES = new Map([
             try {
                 if (selectionDirty && (confirmedActions.size || hasCore ||
                     manualIds.some(id => actionBoxes.has(id)) || !manualIds.length)) {
-                    throw new Error('Modulauswahl geändert. Bitte unter Einstellungen zuerst „Auswahl übernehmen“ anklicken.');
+                    throw new Error('Klicke unter „Einstellungen“ erst auf „Auswahl übernehmen“.');
                 }
                 checkTotalConflicts(manualIds, coreIds);
                 if (!hasCore && !manualIds.length) {
-                    throw new Error('Erst ein Modul über „Zum Gesamtlauf“ hinzufügen.');
+                    throw new Error('Wähle unter „Einstellungen“ mindestens ein Modul aus und klicke auf „Auswahl übernehmen“.');
                 }
                 let coreSnapshot = null;
                 if (hasCore) {
                     await previewCore();
                     coreSnapshot = prepared;
                     if (!coreSnapshot) throw new Error(planText.textContent ||
-                        'Kauf-/Personalvorschau fehlgeschlagen. Protokoll prüfen.');
+                        'Die Vorschau für Wachen, Fahrzeuge oder Personal ist fehlgeschlagen. Details stehen im Protokoll.');
                 } else {
                     invalidate();
                     clearLog();
@@ -9038,7 +9038,7 @@ const KNOWN_VEHICLES = new Map([
             orchestrating = true;
             scheduleRunning = true;
             phaseText.textContent = planText.textContent = '';
-            setStatus('Gesamtlauf läuft');
+            setStatus('Gesamtlauf aktiv');
             showTab('run');
             planStep('', null, 'Gesamtlauf wird vorbereitet …');
             totalProgressText.scrollIntoView({ block: 'start' });
@@ -9139,7 +9139,7 @@ const KNOWN_VEHICLES = new Map([
                     if (core?.verificationFailed) runRefresh.purchaseFailed = true;
                     if (!core || core.fatal) {
                         aborted = true;
-                        log('Kauf-/Personalphasen fehlgeschlagen. Weitere Module nicht gestartet.');
+                        log('Der Lauf wurde abgebrochen. Die übrigen Module wurden nicht gestartet.');
                     }
                 }
                 for (const item of plan.manual) {
@@ -9467,7 +9467,7 @@ const KNOWN_VEHICLES = new Map([
         const statsView = select([['overview','Übersicht'],['buildings','Gebäude'],['vehicles','Fahrzeuge'],['staff','Personal'],['extensions','Erweiterungen']]);
         const statsGroup = select([['type','Nach Typ'],['center','Nach Leitstelle'],['org','Nach Organisation']]);
         const statsSearch = input('search','Tabelle durchsuchen …');
-        const statsRefresh = button('Statistik aktualisieren (lokaler Cache)');
+        const statsRefresh = button('Gespeicherte Daten neu einlesen');
         const statsExportType = select([['vehicles','Fahrzeugbestand nach Typ'],['buildings','Gebäudebestand nach Typ'],['centers','Leitstellenübersicht'],['extensions','Erweiterungen nach Typ'],['matrix','Bestandsmatrix je Leitstelle'],['summary','Aktuelle Statistiktabelle']]);
         const statsExport = button('CSV exportieren');
         const statsInfo = el('p','aio-muted');
@@ -9491,7 +9491,7 @@ const KNOWN_VEHICLES = new Map([
         const statsVehicleOrg = (v,b) => [28,29,74].includes(vehicleType(v)) ? 'Rettungsdienst' :
             [52,94].includes(vehicleType(v)) ? 'BePol' : statsOrganization(Number(b?.building_type));
         const statsColors = ['#4c91ce','#5cb85c','#e4a344','#a68bd1','#db7777','#4eb5ad','#8c9aaa','#c4b65d'];
-        statsPage.append(panel('Bestandsstatistik','Rein lesende Auswertung der gemeinsamen IndexedDB. Keine automatischen Spielaktionen oder API-Abfragen.'),
+        statsPage.append(panel('Bestandsstatistik','Die Statistik verwendet die im Browser gespeicherten Daten. Für aktuelle Zahlen kannst du unten die Gebäude- und Fahrzeugdaten aktualisieren.'),
             row(field('Leitstellen',statsScope),field('Organisation',statsOrg),field('Gebäudetyp',statsBuilding),field('Fahrzeugtyp',statsVehicle)),
             row(field('Auswertung',statsView),field('Gruppierung',statsGroup),statsRefresh),
             row(field('CSV-Auswertung',statsExportType),statsExport),
@@ -9520,7 +9520,7 @@ const KNOWN_VEHICLES = new Map([
                 statsSetOptions(statsVehicle,'Alle Fahrzeugtypen',[...new Map(vs.map(v=>[vehicleType(v),statsVehicleNames.get(vehicleType(v))??'Fahrzeug '+vehicleType(v)]))].sort((a,b)=>a[1].localeCompare(b[1],'de')));
                 resetStatsPage();
             } catch(error) {
-                statsSnapshot=null;statsFiltered=null;statsInfo.textContent='Cache konnte nicht gelesen werden: '+error.message;
+                statsSnapshot=null;statsFiltered=null;statsInfo.textContent='Gespeicherte Daten konnten nicht geladen werden: '+error.message;
                 statsCards.replaceChildren();statsCharts.replaceChildren();statsTable.replaceChildren();statsPager.replaceChildren();
             } finally {statsLoading=false;statsRefresh.disabled=busy;statsExport.disabled=busy||!statsSnapshot;}
         }
@@ -9614,9 +9614,9 @@ const KNOWN_VEHICLES = new Map([
                 statsCount(fms,status==null?'Unbekannt':'FMS '+status);
                 const crew=vehicleCrew(v),max=vehicleMax(v);if(crew!=null){g.crew+=crew;g.crewKnown++;}if(max!=null){g.max+=max;g.maxKnown++;}groupsV.set(key,g);
             }
-            statsInfo.textContent='Cache gelesen um '+readAt.toLocaleTimeString('de-DE')+' · '+(complete?'Fahrzeugcache als vollständig markiert':'Fahrzeugcache möglicherweise unvollständig')+' · Gebäude/Personal/Erweiterungen beziehen sich auf Wachentyp, Fahrzeugorganisation auf die Fahrzeugzuordnung. Fehlende API-Werte bleiben unbekannt.';
+            statsInfo.textContent='Daten eingelesen um '+readAt.toLocaleTimeString('de-DE')+' · '+(complete?'Fahrzeugdaten vollständig eingelesen':'Fahrzeugbestand möglicherweise unvollständig')+' · Für Wachen, Personal und Erweiterungen zählt der Wachentyp. Fahrzeuge werden nach ihrer Organisation gezählt.';
             statsCards.replaceChildren();statsCharts.replaceChildren();
-            statsCard('Leitstellen',fmt(centerIds.size));statsCard('Gebäude',fmt(filteredBuildings.length));statsCard('Fahrzeuge im Cache',fmt(filteredVehicles.length));
+            statsCard('Leitstellen',fmt(centerIds.size));statsCard('Gebäude',fmt(filteredBuildings.length));statsCard('Gespeicherte Fahrzeuge',fmt(filteredVehicles.length));
             statsCard('Personal (bekannte Werte)',staffKnown?fmt(staff):'–');statsCard('Erweiterungen',fmt(extCount));
             const view=statsView.value;
             if(view==='overview'){
@@ -9763,16 +9763,16 @@ const KNOWN_VEHICLES = new Map([
         const refitName=input('text','Pflichtfeld – mindestens 2 Zeichen');
         refitName.minLength=2;
         const refitReusable=input('checkbox');
-        const refitNewOptions=row(field('Name der Umrüstung *',refitName),field('Als Spielvorlage speichern',refitReusable));
+        const refitNewOptions=row(field('Name der Umrüstung *',refitName),field('Im Spiel als Vorlage speichern',refitReusable));
         refitNewOptions.hidden=true;
         let refitLimits=new Map(),refitInputs=new Map(),refitLoadedType='';
         const refitPreview=button('Vorschau');
         const refitRun=button('Starten','primary');
         const refitProgress=el('div','aio-preview-progress');
         const refitFill=el('div','aio-preview-fill');refitProgress.append(refitFill);
-        const refitStatus=el('p','aio-muted','Fahrzeugtyp und Spielvorlage auswählen.');
+        const refitStatus=el('p','aio-muted','Wähle einen Fahrzeugtyp und klicke auf „Umrüstoptionen laden“.');
         const refitLog=el('pre','aio-log aio-module-log');
-        const refitNodes=[panel('Fahrzeugumrüstung','Nur FMS 2 · Nur Credits · Prüfung der aktuellen Fahrzeugwerte.'),
+        const refitNodes=[panel('Fahrzeugumrüstung','Umgerüstet werden nur Fahrzeuge in Status 2. Bezahlt wird mit Credits. Laufende Umrüstungen zählen zum Soll.'),
             row(field('Fahrzeugtyp',refitType),field('Umrüstvorlage',refitTemplate),refitLoad,field('Sollanzahl je Wache',refitTarget)),
             refitEditor,refitNewOptions,row(refitPreview,refitRun),refitStatus,refitProgress,refitLog];
         let refitPlan=null;
@@ -9863,16 +9863,16 @@ const KNOWN_VEHICLES = new Map([
                 const scale=el('div','aio-refit-scale');scale.append(el('span','',fmt(min)),el('span','','Schrittweite '+fmt(step)),el('span','',fmt(max)));
                 wrap.append(el('strong','',label),line,scale);refitEditor.append(wrap);
             }
-            refitEditor.append(el('p','aio-muted','Grenzwerte aus dem aktuellen Spielformular. Umrüstung ausschließlich mit Credits.'));
+            refitEditor.append(el('p','aio-muted','Die zulässigen Werte gibt das Spiel vor.'));
         }
         refitType.onchange=resetRefitEditor;
         refitTemplate.onchange=()=>{clearRefit();drawRefitEditor();};
         refitName.oninput=refitReusable.onchange=refitTarget.oninput=clearRefit;
         async function refitReadVehicleCache(){
             const state=await getSyncState(db,'vehicles');
-            if(!state?.complete||state.inProgress)throw Error('Fahrzeugcache fehlt, ist unvollständig oder wird gerade aktualisiert. Bitte Fahrzeug-API einmal manuell aktualisieren.');
+            if(!state?.complete||state.inProgress)throw Error('Die Fahrzeugdaten sind noch nicht vollständig. Warte, bis die Aktualisierung abgeschlossen ist, oder klicke auf „Fahrzeug-API aktualisieren“.');
             const cached=await getAllData(db,'vehicles');
-            if(!cached.length)throw Error('Fahrzeugcache leer. Bitte Fahrzeug-API einmal manuell aktualisieren.');
+            if(!cached.length)throw Error('Es sind keine Fahrzeugdaten gespeichert. Klicke auf „Fahrzeug-API aktualisieren“.');
             vehicles=cached;rebuildVehicles();
             vehicleReadFrom = null;
         }
@@ -9884,10 +9884,10 @@ const KNOWN_VEHICLES = new Map([
                 await refitReadVehicleCache();
                 const list=selectedToolBuildings().flatMap(b=>vehiclesOf(b.id,Number(refitType.value)));
                 const sample=list.find(v=>statusOf(v)===2)??list[0];
-                if(!sample)throw Error('Kein passendes Fahrzeug in ausgewählten Wachen.');
+                if(!sample)throw Error('An den ausgewählten Wachen gibt es kein Fahrzeug dieses Typs.');
                 const form=await refitForm(Number(sample.id));
                 refitLimits=form?.limits??new Map();refitLoadedType=refitType.value;
-                refitTemplate.replaceChildren(new Option('Umrüstung auswählen',''),...(refitLimits.size?[new Option('Neue individuelle Umrüstung','custom')]:[]),...(form?.templates??[]).map(o=>new Option(o.textContent.trim(),o.value)));
+                refitTemplate.replaceChildren(new Option('Umrüstung auswählen',''),...(refitLimits.size?[new Option('Eigene Umrüstung','custom')]:[]),...(form?.templates??[]).map(o=>new Option(o.textContent.trim(),o.value)));
                 if(refitLimits.size)refitTemplate.value='custom';
                 drawRefitEditor();
                 refitStatus.textContent=refitLimits.size+' einstellbare Eigenschaften · '+(form?.templates.length??0)+' Spielvorlagen gefunden.';
@@ -9917,7 +9917,7 @@ const KNOWN_VEHICLES = new Map([
             clearRefit();cancelled=false;setBusy(true,true);refitLog.textContent='';refitFill.style.width='0%';
             try{
                 const target=Number(refitTarget.value),type=Number(refitType.value),template=refitTemplate.value;
-                if(!refitType.value||!template||!Number.isSafeInteger(target)||target<1)throw Error('Typ, Vorlage und Sollanzahl prüfen.');
+                if(!refitType.value||!template||!Number.isSafeInteger(target)||target<1)throw Error('Wähle Fahrzeugtyp und Umrüstung. Die Sollanzahl je Wache muss mindestens 1 sein.');
                 const stations=selectedToolBuildings();if(!stations.length)throw Error('Wachen auswählen.');
                 await refitReadVehicleCache();
                 const custom=template==='custom';
@@ -9991,7 +9991,7 @@ const KNOWN_VEHICLES = new Map([
                         await sleep(delay);
                         if(refitRunning(refitRows(await fetchPage('/buildings/'+task.building)).get(task.id),task.id)){verified=true;break;}
                     }
-                    if(!verified)throw Error('Start nicht bestätigt – keine automatische Wiederholung.');
+                    if(!verified)throw Error('Der Start der Umrüstung wurde nicht bestätigt. Prüfe das Fahrzeug vor einem erneuten Versuch.');
                     scan.running++;scan.candidates=scan.candidates.filter(id=>id!==task.id);
                     done++;log('Umrüstung gestartet: '+task.id);
                     manualDone('refit', done, errors);
@@ -10046,7 +10046,7 @@ const KNOWN_VEHICLES = new Map([
         };
         const selection = el('section', 'aio-config-selection');
         selection.append(panel('Wachentyp & Aktionen',
-            'Gebäudetyp und Module auswählen, anschließend Auswahl übernehmen. Nur bestätigte Module werden angezeigt.'),
+            'Wähle den Gebäudetyp und die gewünschten Aktionen. Mit „Auswahl übernehmen“ fügst du sie dem Gesamtlauf hinzu.'),
             row(typeField));
         const selectionGrid = el('div', 'aio-config-grid');
         const applySelection = button('Auswahl übernehmen', 'primary');
@@ -10057,7 +10057,7 @@ const KNOWN_VEHICLES = new Map([
         selection.append(moduleSelection);
         const savedSettings = el('section', 'aio-config-save');
         savedSettings.append(centralTypeLabel, row(field('Namenspräfix', centralPrefix),
-            field('Personal-Soll', centralStaff), field('Automatische Werbung', centralHiring)),
+            field('Soll-Personal', centralStaff), field('Automatische Werbung', centralHiring)),
             row(centralSave, centralLoad));
         // Die Einstellungen für Wachenpersonal bleiben mit der bisherigen
         // manuellen Aktion verknüpft; keine zweite Ausführungslogik.
@@ -10492,13 +10492,13 @@ const KNOWN_VEHICLES = new Map([
 
             vehicleCard.badge.textContent =
                 complete
-                    ? 'Cache vorhanden'
+                    ? 'Daten vorhanden'
                     : vehicleCount
-                        ? 'Cache unvollständig'
+                        ? 'Daten unvollständig'
                         : 'Noch nicht geladen';
 
             vehicleCard.detail.textContent =
-                'Fahrzeug-API wird vor der Vorschau aktualisiert.';
+                'Die Fahrzeugdaten werden bei Bedarf vor der Vorschau aktualisiert.';
 
             if (complete) {
                 vehicleCard.fill.style.width =
