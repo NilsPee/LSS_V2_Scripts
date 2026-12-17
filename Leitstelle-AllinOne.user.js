@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      1.0.0
+ // @version      1.0.1
  // @description  Wachen ausbauen, Fahrzeuge kaufen und Personal über mehrere Leitstellen hinweg verwalten.
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '1.0.0';
+    const VERSION = '1.0.1';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -2060,7 +2060,8 @@ const KNOWN_VEHICLES = new Map([
             }
 
             startButton.disabled =
-                value || orchestrating || !totalPlan?.taskTotal;
+                value || orchestrating || !totalPlan?.taskTotal ||
+                totalPlan.taskTotal <= (totalPlan.coreSnapshot?.recruitment?.issues?.length ?? 0);
 
             stopButton.disabled =
                 !isRun || cancelled;
@@ -2078,7 +2079,7 @@ const KNOWN_VEHICLES = new Map([
                     preparedScope !== id;
             }
             recruitRun.disabled = value || !prepared ||
-                preparedScope !== 'recruit';
+                preparedScope !== 'recruit' || !prepared?.recruitment?.targets.length;
             quickSaveAll.disabled = value || !quickSnapshot;
 
             toolsMoveRun.disabled = value ||
@@ -4150,10 +4151,13 @@ const KNOWN_VEHICLES = new Map([
             for (const m of plan.manual) add(m.id, m.title,
                 m.id === 'quickSettings' ? 'Leitstellen' : m.id === 'trailer' ? 'Anhänger' :
                 m.id.startsWith('vehicle') || m.id === 'refit' ? 'Fahrzeuge' : 'Wachen', m.count, m.snapshot);
+            for (const issue of core?.recruitment?.issues ?? []) {
+                planIssue('recruit', issue.id, 'Vorschau – Wache übersprungen', issue.reason, true);
+            }
         }
 
-        function planIssue(id, site, task, reason) {
-            if (!scheduleRunning) return;
+        function planIssue(id, site, task, reason, preview = false) {
+            if (!scheduleRunning && !preview) return;
             const b = boards.get(id);
             const owner = b ?? globalIssues;
             owner.issues.push([site ? buildingLabel(site) : 'Gesamtlauf', task, reason]);
@@ -4840,7 +4844,7 @@ const KNOWN_VEHICLES = new Map([
                     }
                 }
 
-                if (recruitment?.targets.length) {
+                if (recruitCount(recruitment)) {
                     phaseIds.push('recruit');
                 }
 
@@ -4937,8 +4941,8 @@ const KNOWN_VEHICLES = new Map([
                 }
 
                 if (recruitment) {
-                    previewPhase('recruit', recruitment.targets.length,
-                        `${fmt(recruitment.targets.length)} Zielwachen`);
+                    previewPhase('recruit', recruitCount(recruitment),
+                        `${fmt(recruitment.targets.length)} Zielwachen offen` + recruitWarning(recruitment));
                 }
 
                 const phaseSummary = phaseIds.map(id => {
@@ -4953,6 +4957,7 @@ const KNOWN_VEHICLES = new Map([
                         : '') + phaseSummary.join(' · ')
                     : 'An den ausgewählten Wachen ist nichts mehr zu tun.';
 
+                planText.textContent += recruitWarning(recruitment);
                 if (recruitSkippedReason) {
                     planText.textContent += ` · ${recruitSkippedReason}`;
                 }
@@ -5683,7 +5688,7 @@ const KNOWN_VEHICLES = new Map([
 
             const snapshot = prepared;
 
-            if (!snapshot.jobs.length && !snapshot.recruitment?.targets.length) {
+            if (!snapshot.jobs.length && !recruitCount(snapshot.recruitment)) {
                 log(
                     'An den ausgewählten Wachen ist nichts mehr zu tun.'
                 );
@@ -5705,7 +5710,7 @@ const KNOWN_VEHICLES = new Map([
                     ? snapshot.buildingJobs.filter(job =>
                         jobNeedsStage(job, id)).length
                     : id === 'recruit'
-                        ? snapshot.recruitment.targets.length
+                        ? recruitCount(snapshot.recruitment)
                     : id === 'max'
                         ? snapshot.initialMaxTasks.length
                         : snapshot.initialCrewTasks.length;
@@ -5717,7 +5722,7 @@ const KNOWN_VEHICLES = new Map([
             if (!suppressCoreConfirm && !window.confirm(
                 `${snapshot.jobs.length} Wachen mit Bau- oder Fahrzeugaufträgen` +
                 (snapshot.recruitment
-                    ? `, ${snapshot.recruitment.targets.length} Personal-Zielwachen`
+                    ? `, ${snapshot.recruitment.targets.length} Personal-Zielwachen` + recruitWarning(snapshot.recruitment)
                     : '') + '.\n\n' +
                 selectedPhases.join('\n') + '\n\n' +
                 (snapshot.phaseIds.includes('vehicle')
@@ -7920,7 +7925,7 @@ const KNOWN_VEHICLES = new Map([
         recruitPreview.onclick = async () => {
             previewScope = new Set(['recruit']);
             await previewButton.onclick();
-            recruitRun.disabled = !prepared || preparedScope !== 'recruit';
+            recruitRun.disabled = !prepared || preparedScope !== 'recruit' || !prepared?.recruitment?.targets.length;
             recruitStatus.textContent = preparedScope === 'recruit'
                 ? planText.textContent
                 : 'Vorschau fehlgeschlagen. Protokoll prüfen.';
@@ -8034,15 +8039,28 @@ const KNOWN_VEHICLES = new Map([
 
         function missingGoals(goals, groups) {
             return goals.map(goal => ({ ...goal,
-                target: Math.max(0, goal.target - groups.ids.get(goal.key).length)
+                target: Math.max(0, goal.target - groups.counts.get(goal.key))
             })).filter(goal => goal.target > 0);
+        }
+
+        const knownRecruitCourses = new Set(recruitCourses.flatMap(([, ...names]) =>
+            names.map(normalizeEducation)));
+
+        class RecruitListError extends Error {}
+
+        function recruitCount(plan) {
+            return (plan?.targets.length ?? 0) + (plan?.issues?.length ?? 0);
+        }
+
+        function recruitWarning(plan) {
+            return plan?.issues?.length ? ' · Wegen Lesefehlern übersprungen: ' + plan.issues.length : '';
         }
 
         async function recruitGroups(id, goals, source = false) {
             const doc = await recruitPersonnelDoc(id);
             const table = doc.getElementById(`personal_table_${id}`) ??
                 (doc.querySelectorAll('table').length === 1 ? doc.querySelector('table') : null);
-            if (!table) throw new Error(`Wache ${id}: Personalliste fehlt.`);
+            if (!table) throw new RecruitListError(`Wache ${id}: Personalliste fehlt.`);
             const aliases = new Map();
             const ids = new Map();
             for (const goal of goals) {
@@ -8051,22 +8069,43 @@ const KNOWN_VEHICLES = new Map([
                 for (const name of names) aliases.set(normalizeEducation(name), goal.key);
             }
             const seen = new Set();
+            const counts = new Map(goals.map(goal => [goal.key, 0]));
+            let withoutId = 0;
+            let unclear = 0;
+            let line = 0;
             for (const row of table.querySelectorAll('tbody tr')) {
+                line++;
                 const cells = row.querySelectorAll('td');
-                const person = cells[0]?.querySelector('input[value]');
                 if (cells.length < 4) continue;
+                const person = cells[0].querySelector('input[value]');
+                const education = normalizeEducation(cells[2].textContent);
+                const key = aliases.get(education);
+                const free = !normalizeEducation(cells[3].textContent);
                 if (!person || !/^\d+$/.test(person.value)) {
-                    throw new Error(`Wache ${id}: Personaleintrag nicht eindeutig lesbar.`);
+                    // Erkennbare Fachkräfte ohne Auswahlfeld nur im Zielbestand zählen.
+                    // Für Quellen und Übernahmebestätigungen sind echte IDs nötig.
+                    if (source) continue;
+                    if (!person && normalizeEducation(cells[1].textContent) && knownRecruitCourses.has(education)) {
+                        withoutId++;
+                        if (key && free) counts.set(key, counts.get(key) + 1);
+                    } else {
+                        unclear ||= line;
+                    }
+                    continue;
                 }
                 if (seen.has(person.value)) continue;
                 seen.add(person.value);
-                const key = aliases.get(normalizeEducation(cells[2].textContent));
-                if (key && (!source || !person.disabled) && !normalizeEducation(cells[3].textContent)) {
+                if (key && (!source || !person.disabled) && free) {
+                    counts.set(key, counts.get(key) + 1);
                     ids.get(key).push(person.value);
                 }
             }
 
-            return { ids, total: seen.size, seen };
+            // Bei unklarem Bestand nur ein sicher erreichtes Soll anerkennen.
+            if (unclear && missingGoals(goals, { counts }).length) {
+                throw new RecruitListError(`Wache ${id}: Personalzeile ${unclear} ohne eindeutige ID. Bestand unklar.`);
+            }
+            return { ids, counts, total: seen.size + withoutId, seen };
         }
 
         async function adoptPersonnel(targetId, chosen) {
@@ -8223,11 +8262,19 @@ const KNOWN_VEHICLES = new Map([
                 const needs = new Map();
                 const lines = [];
                 let checked = 0;
+                const issues = [];
                 const signature = recruitSignature(config, selectedTargets);
                 for (const station of selectedTargets) {
                     if (overallStopRequested && !previewScope) throw new Error('Vorschau angehalten.');
-                    const counts = await recruitGroups(station.id, config.goals);
-                    const needed = missingGoals(config.goals, counts);
+                    let counts;
+                    try {
+                        counts = await recruitGroups(station.id, config.goals);
+                    } catch (error) {
+                        if (!(error instanceof RecruitListError)) throw error;
+                        issues.push({ id: station.id, reason: error.message });
+                        log('FEHLER Personalvorschau · übersprungen · ' + error.message);
+                    }
+                    const needed = counts ? missingGoals(config.goals, counts) : [];
                     if (needed.length) {
                         targets.push(station);
                         needs.set(station.id, needed);
@@ -8239,9 +8286,11 @@ const KNOWN_VEHICLES = new Map([
                 }
                 recruitList.textContent = 'Soll je Wache: ' + describeGoals(config.goals) +
                     '\n' + lines.join('\n') + (targets.length > 100 ? '\n…' : '');
-                recruitStatus.textContent = targets.length + ' Zielwachen offen';
-                return { config, targets, needs, signature,
-                    alreadyComplete: selectedTargets.length - targets.length,
+                if (issues.length) recruitList.textContent += '\nÜbersprungen:\n' +
+                    issues.map(issue => issue.reason).join('\n');
+                recruitStatus.textContent = targets.length + ' Zielwachen offen' + recruitWarning({ issues });
+                return { config, targets, needs, issues, signature,
+                    alreadyComplete: selectedTargets.length - targets.length - issues.length,
                     selectedTargetIds: selectedTargets.map(station => Number(station.id)) };
             }
             const targets = selectedTargets.filter(item => {
@@ -8269,7 +8318,7 @@ const KNOWN_VEHICLES = new Map([
         }
 
         async function runRecruitment(recruitment, onError) {
-            const { config, targets } = recruitment;
+            const { config, targets, issues = [] } = recruitment;
             if (recruitSignature(recruitConfig(), recruitTargets(config)) !==
                 recruitment.signature) {
                 throw new Error('Personalauswahl geändert – neue Vorschau erstellen.');
@@ -8278,7 +8327,7 @@ const KNOWN_VEHICLES = new Map([
                 throw new Error('CSRF-Token fehlt.');
             }
 
-            beginPhase('recruit', targets.length);
+            beginPhase('recruit', recruitCount(recruitment));
             log(`\n--- Polizei-/BePo-Personal: ${targets.length} Wachen ---`);
             // Auch bereits fertige Zielwachen bleiben als Quellen gesperrt.
             const targetIds = new Set(recruitment.selectedTargetIds);
@@ -8303,6 +8352,10 @@ const KNOWN_VEHICLES = new Map([
             let errors = 0;
 
             try {
+                for (const issue of issues) {
+                    onError('Personalvorschau · übersprungen · ' + issue.reason);
+                    updatePhase('recruit', ++errors, buildingLabel(issue.id), true);
+                }
                 for (let index = 0; index < targets.length; index++) {
                     if (cancelled) {
                         break;
@@ -8330,7 +8383,7 @@ const KNOWN_VEHICLES = new Map([
                     recruitStatus.textContent =
                         `${index + 1}/${targets.length} Wachen · ` +
                         `${totals.confirmed}/${totals.expected} Übernahmen bestätigt · ${errors} Fehler`;
-                    updatePhase('recruit', index + 1,
+                    updatePhase('recruit', issues.length + index + 1,
                         buildingLabel(target.id), failed);
                     await sleep(ACTION_DELAY);
                 }
@@ -8338,7 +8391,7 @@ const KNOWN_VEHICLES = new Map([
                 recruitStatus.textContent += cancelled ? ' · angehalten'
                     : errors ? ' · unvollständig' : ' · abgeschlossen';
                 finishPhase('recruit', cancelled);
-                if (totals.confirmed || errors) await afterBuildingChanges();
+                if (totals.confirmed || errors > issues.length) await afterBuildingChanges();
             } catch (error) {
                 recruitStatus.textContent =
                     `Fehler Personalverschiebung · Ablauf: ${error.message}`;
@@ -8984,10 +9037,11 @@ const KNOWN_VEHICLES = new Map([
                 planText.textContent = `Gesamtvorschau: ${fmt(coreCount + manualCount)} ` +
                     `offene Aufgaben in ${fmt((coreSnapshot?.phaseIds.length ?? 0) +
                         manual.filter(item => item.count).length)} Modulen.`;
+                planText.textContent += recruitWarning(coreSnapshot?.recruitment);
                 buildSchedule(totalPlan);
                 phaseText.textContent = '';
                 phaseProgress.hidden = true;
-                startButton.disabled = coreCount + manualCount === 0;
+                startButton.disabled = totalPlan.taskTotal <= (coreSnapshot?.recruitment?.issues?.length ?? 0);
                 showTab('run');
                 runPage.scrollIntoView({ block: 'start' });
             } catch (error) {
