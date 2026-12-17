@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      1.0.1
+ // @version      1.0.2
  // @description  Wachen ausbauen, Fahrzeuge kaufen und Personal über mehrere Leitstellen hinweg verwalten.
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '1.0.1';
+    const VERSION = '1.0.2';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -8077,25 +8077,30 @@ const KNOWN_VEHICLES = new Map([
                 line++;
                 const cells = row.querySelectorAll('td');
                 if (cells.length < 4) continue;
-                const person = cells[0].querySelector('input[value]');
+                const person = cells[0].querySelector('input[type="checkbox"][value]') ??
+                    cells[0].querySelector('input:not([type="hidden"])[value]');
                 const education = normalizeEducation(cells[2].textContent);
                 const key = aliases.get(education);
-                const free = !normalizeEducation(cells[3].textContent);
+                const bound = Boolean(normalizeEducation(cells[3].textContent));
+                const status = normalizeEducation(cells[4]?.textContent);
+                const inVehicle = /^im fahrzeug(?:\s*:|$)/.test(status);
+                const available = !status || status === 'verfügbar';
                 if (!person || !/^\d+$/.test(person.value)) {
-                    // Erkennbare Fachkräfte ohne Auswahlfeld nur im Zielbestand zählen.
-                    // Für Quellen und Übernahmebestätigungen sind echte IDs nötig.
-                    if (source) continue;
-                    if (!person && normalizeEducation(cells[1].textContent) && knownRecruitCourses.has(education)) {
+                    // Belegte Fahrzeuge ändern den Bestand der Wache nicht.
+                    // Ohne ID niemals auswählen oder als Übernahme bestätigen.
+                    const named = normalizeEducation(cells[1].textContent);
+                    if (named && (inVehicle || status === 'verfügbar' ||
+                        (!person && knownRecruitCourses.has(education)))) {
                         withoutId++;
-                        if (key && free) counts.set(key, counts.get(key) + 1);
-                    } else {
+                        if (!source && key) counts.set(key, counts.get(key) + 1);
+                    } else if (!source) {
                         unclear ||= line;
                     }
                     continue;
                 }
                 if (seen.has(person.value)) continue;
                 seen.add(person.value);
-                if (key && (!source || !person.disabled) && free) {
+                if (key && (!source || (!person.disabled && !bound && available))) {
                     counts.set(key, counts.get(key) + 1);
                     ids.get(key).push(person.value);
                 }
@@ -8105,7 +8110,7 @@ const KNOWN_VEHICLES = new Map([
             if (unclear && missingGoals(goals, { counts }).length) {
                 throw new RecruitListError(`Wache ${id}: Personalzeile ${unclear} ohne eindeutige ID. Bestand unklar.`);
             }
-            return { ids, counts, total: seen.size + withoutId, seen };
+            return { ids, counts, total: seen.size + (source ? 0 : withoutId), seen };
         }
 
         async function adoptPersonnel(targetId, chosen) {
