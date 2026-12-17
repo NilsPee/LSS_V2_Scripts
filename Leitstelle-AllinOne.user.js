@@ -2,7 +2,7 @@
  // ==UserScript==
  // @name         LSS All in One
  // @namespace    NilsPe.lss.all.in.one
- // @version      0.6.0-beta.23
+ // @version      0.6.0-beta.24
  // @description  Leitstellen-Werkzeuge mit Einzelmodulen und wählbarem Gesamtlauf
  // @author       NilsPe
  // @match        https://*.leitstellenspiel.de/*
@@ -17,7 +17,7 @@
 (async function () {
     'use strict';
 
-    const VERSION = '0.6.0-beta.23';
+    const VERSION = '0.6.0-beta.24';
     const PAGE_URL = '/settings/index?lss_all_in_one=1';
 
     const PAGE_SIZE = 100;
@@ -2073,8 +2073,8 @@ const KNOWN_VEHICLES = new Map([
             trailerRun.disabled = value || !trailerSnapshot;
             refitRun.disabled = value || !refitPlan?.tasks.length;
             shareRun.disabled = value || !shareSnapshot;
-            recruitEducation.disabled = value ||
-                recruitMode.value !== 'trained';
+            towType.disabled = value || towType.options.length < 2;
+            syncRecruitFields();
             quickUpdateButtons();
         }
 
@@ -3042,7 +3042,8 @@ const KNOWN_VEHICLES = new Map([
             let position = 0;
             for (const line of extensionList.children) {
                 if (line.dataset.type == null) continue;
-                const active = line.querySelector('input[type="checkbox"]').checked;
+                const active = line.querySelector('input[type="checkbox"]').checked ||
+                    stateFrom(line.querySelector('select')) != null;
                 line.classList.toggle('aio-selected-row',active);
                 line.firstElementChild.textContent = active ? String(++position)+'.' : '–';
             }
@@ -3182,6 +3183,7 @@ const KNOWN_VEHICLES = new Map([
 
                 const enabled = select(STATES);
                 enabled.value = stateTo(old?.enabled);
+                enabled.addEventListener('change', updateExtensionRows);
 
                 const nameNode = el('strong','aio-compact-name',`${name} (${id})`);
                 nameNode.title = `${name} (${id})`;
@@ -4474,7 +4476,7 @@ const KNOWN_VEHICLES = new Map([
                         recruitStatus.textContent = recruitSkippedReason;
                         log(`HINWEIS ${recruitSkippedReason}`);
                     } else {
-                        recruitment = prepareRecruitment();
+                        recruitment = await prepareRecruitment();
                     }
                 }
 
@@ -6956,16 +6958,72 @@ const KNOWN_VEHICLES = new Map([
         const trailerList = el('pre', 'aio-log');
         const trailerProgress = el('div', 'aio-preview-progress');
         const trailerFill = el('div', 'aio-preview-fill');
-        const knownTrailerTypes = new Map([
-            [0, [143, 111, 113, 115, 141, 168, 70, 186]],
-            [18, [143, 111, 113, 115, 141, 168, 70, 186]],
-            [9, [43, 110, 44, 66, 67, 68, 92, 101,
-                102, 112, 146, 178, 183]],
-            [11, [136]],
-            [12, [70, 132, 174, 175]],
-            [15, [70]],
-            [25, [155]]
+        // LSS-Manager/LSSM-V.4, src/i18n/de_DE/vehicles.ts (ccb032ca),
+        // ergänzt um FW-Zugfahrzeuge aus LSS-Forum, Thema 25675, Beitrag 67.
+        // Keine Abrollbehälter oder Außenlasten. Die konkrete ID prüft das Spiel-Formular.
+        const trailerRules = new Map([
+            [43, { buildings: [9], tows: [42] }], // BRmG R
+            [44, { buildings: [9], tows: [39, 40, 41, 45] }], // Anh DLE
+            [66, { buildings: [9], tows: [65] }], // Anh MzB
+            [67, { buildings: [9], tows: [65] }], // Anh SchlB
+            [68, { buildings: [9], tows: [65] }], // Anh MzAB
+            [70, { buildings: [0, 12, 15, 18], tows: [63, 64] }], // MZB
+            [92, { buildings: [9], tows: [93] }], // Anh Hund
+            [101, { buildings: [9], tows: [100, 123] }], // Anh SwPu
+            [102, { buildings: [9], tows: [100, 123] }], // Anh 7
+            [110, { buildings: [9], tows: [41] }], // NEA50
+            [111, { buildings: [0, 18], tows: [1, 4, 6, 8, 9, 15, 16, 18, 21, 22, 27, 46, 53, 83, 90, 104, 105] }], // NEA50
+            [112, { buildings: [9], tows: [122] }], // NEA200
+            [113, { buildings: [0], tows: [1, 4, 6, 8, 9, 15, 16, 18, 21, 22, 27, 46, 53, 90, 104, 105] }], // NEA200
+            [115, { buildings: [0, 18], tows: [1, 4, 5, 6, 8, 9, 15, 16, 18, 21, 22, 27, 46, 53, 83, 90, 104, 105] }], // Anh Lüfter
+            [132, { buildings: [12], tows: [133] }], // FKH
+            [136, { buildings: [11, 24], tows: [134, 135, 137] }], // Anh Pferdetransport
+            [141, { buildings: [0, 18], tows: [138] }], // FKH
+            [143, { buildings: [0, 18], tows: [1, 4, 5, 6, 8, 9, 15, 16, 18, 21, 22, 27, 36, 37, 53, 88, 89, 90, 104, 105] }], // Anh Schlauch
+            [146, { buildings: [9], tows: [145] }], // Anh FüLa
+            [155, { buildings: [25], tows: [149, 150] }], // Anh Höhenrettung (Bergrettung)
+            [168, { buildings: [0, 18], tows: [1, 4, 6, 8, 9, 15, 16, 18, 21, 22, 27, 36, 37, 53, 88, 89, 90, 104, 105] }], // Anh Sonderlöschmittel
+            [174, { buildings: [12], tows: [171, 173] }], // Anh TeSi
+            [175, { buildings: [12], tows: [172] }], // Anh NEA 50
+            [178, { buildings: [9], tows: [176] }], // Anh 12 Lbw (FGr Log-V)
+            [183, { buildings: [9], tows: [181] }], // Anh Plattform (FGr BrB)
+            [186, { buildings: [0, 18], tows: [1, 4, 5, 6, 8, 9, 15, 16, 18, 21, 22, 27, 36, 37, 53, 88, 89, 90, 104, 105, 185] }], // Anh Tierrettung
+            [191, { buildings: [0, 18], tows: [11, 104, 105, 106, 107, 190] }], // Anh Waldbrand
         ]);
+        function trailersFor(type) {
+            if (type === '') return [];
+            return [...trailerRules].filter(([, rule]) =>
+                rule.buildings.includes(Number(type))).map(([id]) => id);
+        }
+
+        function refreshTowTypes(saved = '') {
+            const allowed = trailerRules.get(Number(trailerType.value))?.tows ?? [];
+            const choices = vehicleTypes.filter(([id]) => allowed.includes(id));
+            towType.replaceChildren(new Option('Zugfahrzeug-Typ wählen', ''),
+                ...choices.map(([id, name]) => new Option(name, String(id))));
+            if (choices.some(([id]) => String(id) === String(saved))) {
+                towType.value = String(saved);
+            } else if (choices.length === 1) {
+                towType.selectedIndex = 1;
+            }
+            towType.disabled = busy || !choices.length;
+        }
+
+        function refreshTrailerTypes(saved = '', tow = '') {
+            const allowed = trailersFor(buildingType.value);
+            trailerType.replaceChildren(new Option('Anhänger-Typ wählen', ''),
+                ...vehicleTypes.filter(([id]) => allowed.includes(id))
+                    .map(([id, name]) => new Option(name, String(id))));
+            if (allowed.includes(Number(saved))) trailerType.value = String(saved);
+            refreshTowTypes(tow);
+            clearTrailerPreview();
+        }
+        trailerType.addEventListener('change', () => {
+            refreshTowTypes();
+            clearTrailerPreview();
+            trailerList.textContent = '';
+            trailerStatus.textContent = 'Neue Vorschau erforderlich.';
+        });
         let trailerSnapshot = null;
 
         trailerRun.disabled = true;
@@ -7015,8 +7073,8 @@ const KNOWN_VEHICLES = new Map([
             const towTypeId = Number(towType.value);
 
             if (!trailerType.value || !towType.value ||
-                trailerTypeId === towTypeId) {
-                throw new Error('Verschiedene Anhänger- und Zugfahrzeugtypen wählen.');
+                !trailerRules.get(trailerTypeId)?.tows.includes(towTypeId)) {
+                throw new Error('Anhänger und passendes Zugfahrzeug wählen.');
             }
 
             const stations = selectedToolBuildings();
@@ -7029,9 +7087,7 @@ const KNOWN_VEHICLES = new Map([
             const trailers = [];
 
             for (const building of stations) {
-                if (!(knownTrailerTypes.get(
-                    Number(building.building_type)) ?? []
-                ).includes(trailerTypeId)) {
+                if (!trailersFor(building.building_type).includes(trailerTypeId)) {
                     throw new Error(
                         `Anhänger-Typ ${trailerTypeId} passt nicht zu ` +
                         `Wachentyp ${building.building_type}.`
@@ -7076,9 +7132,7 @@ const KNOWN_VEHICLES = new Map([
             const otherTrailers = stations.flatMap(building =>
                 vehiclesAt(building.id)
                     .filter(vehicle =>
-                        (knownTrailerTypes.get(
-                            Number(building.building_type)) ?? []
-                        ).includes(vehicleType(vehicle)) &&
+                        trailersFor(building.building_type).includes(vehicleType(vehicle)) &&
                         vehicleType(vehicle) !== trailerTypeId)
                     .map(vehicle => ({
                         id: Number(vehicle.id),
@@ -7234,7 +7288,10 @@ const KNOWN_VEHICLES = new Map([
                     }
 
                     try {
-                        const current = await trailerAssignment(item.id);
+                    const current = await trailerAssignment(item.id);
+                    if (!current.allowedTowIds.includes(item.towId)) {
+                        throw new Error('Zugfahrzeug nicht mehr zulässig.');
+                    }
 
                         if (current.towId !== item.previousTowId ||
                             current.random !== item.wasRandom) {
@@ -7312,17 +7369,41 @@ const KNOWN_VEHICLES = new Map([
         ]);
         const recruitMode = select([
             ['untrained', 'Ohne Ausbildung'],
-            ['trained', 'Mit Ausbildung (BePo)']
+            ['trained', 'Mit Ausbildung (BePo)'],
+            ['mixed', 'Mehrere Zielzahlen (BePo)']
         ]);
         const recruitEducation = select([
-            ['zugfuehrer', 'Zugführer'],
-            ['hundertschaftsfuehrer', 'Hundertschaftsführer'],
+            ['zugfuehrer', 'Zugführer (leBefKw)'],
+            ['hundertschaftsfuehrer', 'Hundertschaftsführer (FüKw)'],
             ['wasserwerfer', 'Wasserwerfer'],
             ['sek', 'SEK'],
             ['mek', 'MEK'],
             ['hundefuehrer', 'Hundeführer']
         ]);
         const recruitTarget = input('number', '110');
+        const recruitGoals = new Map([
+            ...[...recruitEducation.options].map(option =>
+                [option.value, { label: option.textContent, node: input('number', '0') }]),
+            ['untrained', { label: 'Ohne Ausbildung', node: input('number', '0') }]
+        ]);
+        const recruitGoalControls = Object.fromEntries([...recruitGoals]
+            .map(([key, goal]) => ['recruitGoal_' + key, goal.node]));
+        const recruitGoalRows = row(...[recruitGoals.get('untrained'),
+            ...[...recruitEducation.options].map(option => recruitGoals.get(option.value))]
+            .map(goal => field(goal.label, goal.node)));
+        const recruitGoalNote = el('p', 'aio-muted',
+            'Soll je Zielwache. Leer oder 0 lässt die Gruppe unverändert. ' +
+            'Vorhandenes Personal zählt je Gruppe. Die Mindestbestände gelten gemeinsam.');
+        function syncRecruitFields() {
+            const bepo = recruitType.value === '11';
+            if (!bepo) recruitMode.value = 'untrained';
+            const mixed = bepo && recruitMode.value === 'mixed';
+            recruitMode.disabled = busy || !bepo;
+            recruitEducation.disabled = busy || recruitMode.value !== 'trained';
+            recruitEducation.closest('label').hidden = mixed;
+            recruitTarget.closest('label').hidden = mixed;
+            recruitGoalRows.hidden = recruitGoalNote.hidden = !mixed;
+        }
         const recruitPoliceReserve = input('number', '36');
         const recruitBepoReserve = input('number', '244');
         const recruitSourceScope = select([
@@ -7442,6 +7523,7 @@ const KNOWN_VEHICLES = new Map([
                 field('Ausbildung', recruitEducation),
                 field('Zielzahl', recruitTarget)
             ),
+            recruitGoalNote, recruitGoalRows,
             row(
                 field('Mindestpersonal Polizei', recruitPoliceReserve),
                 field('Mindestpersonal BePo', recruitBepoReserve),
@@ -7488,19 +7570,33 @@ const KNOWN_VEHICLES = new Map([
             const policeReserve = Number(recruitPoliceReserve.value);
             const bepoReserve = Number(recruitBepoReserve.value);
 
-            if (!Number.isSafeInteger(target) || target < 0 ||
+            const goals = [];
+            if (mode === 'mixed') {
+                if (!recruitBepoReserve.value || !recruitPoliceReserve.value) {
+                    throw new Error('Mindestpersonal für beide Quelltypen angeben.');
+                }
+                for (const [key, { label, node }] of recruitGoals) {
+                    const value = Number(node.value);
+                    if (!node.checkValidity() || !Number.isSafeInteger(value) || value < 0) {
+                        throw new Error(label + ': ganze Zielzahl ab 0 eingeben.');
+                    }
+                    if (value) goals.push({ key, label, target: value });
+                }
+                if (!goals.length) throw new Error('Mindestens eine Zielzahl größer 0 eingeben.');
+            }
+            if ((mode !== 'mixed' && (!Number.isSafeInteger(target) || target < 0)) ||
                 !Number.isSafeInteger(policeReserve) || policeReserve < 2 ||
                 !Number.isSafeInteger(bepoReserve) || bepoReserve < 0) {
                 throw new Error('Zielzahl und Mindestpersonal prüfen.');
             }
 
-            if (mode === 'trained' && type !== 11) {
+            if (mode !== 'untrained' && type !== 11) {
                 throw new Error('Ausbildungsmodus ist nur für BePo verfügbar.');
             }
 
             if (recruitSourceScope.value === 'custom' && !centers.some(c => sourceCenterIds.has(Number(c.id)))) throw new Error('Mindestens eine gültige Quell-Leitstelle auswählen.');
             return {
-                type, mode, target, policeReserve, bepoReserve,
+                type, mode, target, goals, policeReserve, bepoReserve,
                 sourceCenters: [...sourceCenterIds].sort((a,b) => a-b),
                 education: recruitEducation.value,
                 sourceScope: recruitSourceScope.value,
@@ -7520,6 +7616,113 @@ const KNOWN_VEHICLES = new Map([
 
         async function recruitPersonnelDoc(id) {
             return fetchPage(`/buildings/${id}/schooling_personal_select`);
+        }
+
+        function describeGoals(goals) {
+            return goals.map(goal => goal.target + ' × ' + goal.label).join(' · ');
+        }
+
+        function missingGoals(goals, groups) {
+            return goals.map(goal => ({ ...goal,
+                target: Math.max(0, goal.target - groups.ids.get(goal.key).length)
+            })).filter(goal => goal.target > 0);
+        }
+
+        async function recruitGroups(id, goals, source = false) {
+            const doc = await recruitPersonnelDoc(id);
+            const table = doc.getElementById(`personal_table_${id}`) ??
+                (doc.querySelectorAll('table').length === 1 ? doc.querySelector('table') : null);
+            if (!table) throw new Error(`Wache ${id}: Personalliste fehlt.`);
+            const aliases = new Map();
+            const ids = new Map();
+            for (const goal of goals) {
+                ids.set(goal.key, []);
+                const names = goal.key === 'untrained' ? [''] : recruitEducationAliases.get(goal.key);
+                for (const name of names) aliases.set(normalizeEducation(name), goal.key);
+            }
+            const seen = new Set();
+            for (const row of table.querySelectorAll('tbody tr')) {
+                const cells = row.querySelectorAll('td');
+                const person = cells[0]?.querySelector('input[value]');
+                if (!person || !cells[3] || !/^\d+$/.test(person.value) ||
+                    seen.has(person.value)) continue;
+                seen.add(person.value);
+                const key = aliases.get(normalizeEducation(cells[2].textContent));
+                if (key && (!source || !person.disabled) && !normalizeEducation(cells[3].textContent)) {
+                    ids.get(key).push(person.value);
+                }
+            }
+            if (!seen.size && table.querySelector('tbody tr td:nth-child(4)')) {
+                throw new Error(`Wache ${id}: Personalliste nicht lesbar.`);
+            }
+            return { ids, total: seen.size };
+        }
+
+        async function adoptPersonnel(targetId, chosen) {
+            const token = csrf();
+            if (!token) throw new Error('CSRF-Token fehlt.');
+            const body = new URLSearchParams({
+                utf8: '✓', authenticity_token: token, commit: 'Personal übernehmen'
+            });
+            for (const id of chosen) body.append('personal_ids[]', id);
+            const response = await fetch(`/buildings/${targetId}/adopt`, {
+                method: 'POST', credentials: 'same-origin', body, redirect: 'manual'
+            });
+            if (response.status >= 400) throw new Error('Übernahme HTTP ' + response.status);
+        }
+
+        async function fillRecruitGroups(target, goals, sources, pools, used) {
+            const before = await recruitGroups(target.id, goals);
+            const needed = missingGoals(goals, before);
+            if (!needed.length || cancelled) return { confirmed: 0, missing: [], uncertain: 0 };
+            const chosen = [];
+            // Fachkräfte zuerst. Alle Gruppen teilen dieselbe Reserve der Quellwache.
+            for (const goal of needed) {
+                let left = goal.target;
+                for (const source of sources) {
+                    if (cancelled || !left) break;
+                    if (!source.available) continue;
+                    if (!pools.has(source.id)) {
+                        try {
+                            const groups = await recruitGroups(source.id, goals, true);
+                            source.available = Math.max(0, Math.min(source.available,
+                                groups.total - source.reserve));
+                            pools.set(source.id, groups.ids);
+                            await sleep(ACTION_DELAY);
+                        } catch (error) {
+                            source.available = 0;
+                            log('FEHLER Quelle ' + buildingLabel(source.id) + ': ' + error.message);
+                            continue;
+                        }
+                    }
+                    const group = pools.get(source.id).get(goal.key);
+                    while (left && source.available && group.length) {
+                        const id = group.pop();
+                        if (used.has(id)) continue;
+                        used.add(id);
+                        chosen.push(id);
+                        source.available--;
+                        left--;
+                    }
+                }
+            }
+            if (cancelled) return { confirmed: 0, missing: [], uncertain: 0 };
+            if (!chosen.length) throw new Error('Kein passendes Personal verfügbar. Fehlt: ' +
+                describeGoals(needed));
+            // Bei unklarem POST-Ergebnis dieselben IDs nicht an weitere Wachen schicken.
+            await adoptPersonnel(target.id, chosen);
+            let after, arrived;
+            for (const delay of CONFIRM_DELAYS) {
+                if (delay) await sleep(delay);
+                after = await recruitGroups(target.id, goals);
+                arrived = new Set([...after.ids.values()].flat());
+                if (chosen.every(id => arrived.has(id))) break;
+            }
+            const missing = missingGoals(goals, after);
+            const confirmed = chosen.filter(id => arrived.has(id)).length;
+            log(buildingLabel(target.id) + ': ' + confirmed + '/' + chosen.length +
+                ' Übernahmen bestätigt.');
+            return { confirmed, missing, uncertain: chosen.length - confirmed };
         }
 
         function recruitEligible(doc, id, config) {
@@ -7585,18 +7788,42 @@ const KNOWN_VEHICLES = new Map([
             } else {
                 recruitTarget.value = '110';
             }
-            recruitEducation.disabled = recruitMode.value !== 'trained';
+            syncRecruitFields();
             clearRecruitPreview();
         };
 
         recruitMode.onchange = () => {
-            recruitEducation.disabled = recruitMode.value !== 'trained';
+            syncRecruitFields();
             clearRecruitPreview();
         };
 
-        function prepareRecruitment() {
+        async function prepareRecruitment() {
             const config = recruitConfig();
             const selectedTargets = recruitTargets(config);
+            if (config.mode === 'mixed') {
+                const targets = [];
+                const lines = [];
+                let checked = 0;
+                const signature = recruitSignature(config, selectedTargets);
+                for (const station of selectedTargets) {
+                    if (overallStopRequested && !previewScope) throw new Error('Vorschau angehalten.');
+                    const counts = await recruitGroups(station.id, config.goals);
+                    const needed = missingGoals(config.goals, counts);
+                    if (needed.length) {
+                        targets.push(station);
+                        if (lines.length < 100) lines.push(buildingLabel(station.id) +
+                            ' · fehlt: ' + describeGoals(needed));
+                    }
+                    recruitStatus.textContent = `${++checked} / ${selectedTargets.length} geprüft`;
+                    await sleep(ACTION_DELAY);
+                }
+                recruitList.textContent = 'Soll je Wache: ' + describeGoals(config.goals) +
+                    '\n' + lines.join('\n') + (targets.length > 100 ? '\n…' : '');
+                recruitStatus.textContent = targets.length + ' Zielwachen offen';
+                return { config, targets, signature,
+                    alreadyComplete: selectedTargets.length - targets.length,
+                    selectedTargetIds: selectedTargets.map(station => Number(station.id)) };
+            }
             const targets = config.mode === 'untrained'
                 ? selectedTargets.filter(item => {
                     const current = item.personal_count;
@@ -7670,6 +7897,7 @@ const KNOWN_VEHICLES = new Map([
                 .filter(item => item.available > 0)
                 .sort((a, b) => b.available - a.available || a.id - b.id);
             const pools = new Map();
+            const used = new Set();
             let moved = 0;
             let errors = 0;
 
@@ -7685,112 +7913,98 @@ const KNOWN_VEHICLES = new Map([
                         `${targets.length} · ${buildingLabel(target.id)}`);
 
                     try {
-                        const targetDoc = await recruitPersonnelDoc(target.id);
-                        const targetPersonnel = recruitEligible(
-                            targetDoc, target.id, config
-                        );
-                        const current = config.mode === 'trained'
-                            ? targetPersonnel.ids.length
-                            : targetPersonnel.total;
-                        const needed = Math.max(config.target - current, 0);
-                        const chosen = [];
-                        const reservations = [];
-
-                        for (const source of sources) {
-                            if (cancelled || chosen.length >= needed) {
-                                break;
+                        if (config.mode === 'mixed') {
+                            const result = await fillRecruitGroups(target, config.goals, sources, pools, used);
+                            if (cancelled && !result.confirmed && !result.uncertain) break;
+                            moved += result.confirmed;
+                            if (result.missing.length || result.uncertain) {
+                                throw new Error([
+                                    result.missing.length ? 'Fehlt: ' + describeGoals(result.missing) : '',
+                                    result.uncertain ? result.uncertain + ' Übernahmen unbestätigt' : ''
+                                ].filter(Boolean).join(' · '));
                             }
+                        } else {
+                            const targetDoc = await recruitPersonnelDoc(target.id);
+                            const targetPersonnel = recruitEligible(
+                                targetDoc, target.id, config
+                            );
+                            const current = config.mode === 'trained'
+                                ? targetPersonnel.ids.length
+                                : targetPersonnel.total;
+                            const needed = Math.max(config.target - current, 0);
+                            const chosen = [];
+                            const reservations = [];
 
-                            if (source.available <= 0) {
-                                continue;
-                            }
-
-                            try {
-                                if (!pools.has(source.id)) {
-                                    const doc = await recruitPersonnelDoc(source.id);
-                                    const personnel = recruitEligible(
-                                        doc, source.id, config
-                                    );
-                                    source.available = Math.max(
-                                        Math.min(source.available,
-                                            personnel.total - source.reserve),
-                                        0
-                                    );
-                                    pools.set(source.id, personnel.ids);
+                            for (const source of sources) {
+                                if (cancelled || chosen.length >= needed) {
+                                    break;
                                 }
 
-                                const pool = pools.get(source.id);
-                                const count = Math.min(
-                                    needed - chosen.length,
-                                    source.available,
-                                    pool.length
-                                );
-
-                                if (count <= 0) {
+                                if (source.available <= 0) {
                                     continue;
                                 }
 
-                                const ids = pool.splice(0, count);
-                                chosen.push(...ids);
-                                source.available -= ids.length;
-                                reservations.push({ source, pool, ids });
-                            } catch (error) {
-                                log(`FEHLER Personalverschiebung · Quelle ` +
-                                    `${buildingLabel(source.id)}: ${error.message}`);
-                                source.available = 0;
-                            }
-                        }
-
-                        if (cancelled) {
-                            for (const { source, pool, ids } of reservations) {
-                                pool.unshift(...ids);
-                                source.available += ids.length;
-                            }
-                            break;
-                        }
-
-                        if (chosen.length) {
-                            const token = csrf();
-
-                            const body = new URLSearchParams({
-                                utf8: '✓',
-                                authenticity_token: token,
-                                commit: 'Personal übernehmen'
-                            });
-
-                            for (const id of chosen) {
-                                body.append('personal_ids[]', id);
-                            }
-
-                            try {
-                                const response = await fetch(
-                                    `/buildings/${target.id}/adopt`, {
-                                        method: 'POST',
-                                        credentials: 'same-origin',
-                                        body,
-                                        redirect: 'manual'
+                                try {
+                                    if (!pools.has(source.id)) {
+                                        const doc = await recruitPersonnelDoc(source.id);
+                                        const personnel = recruitEligible(
+                                            doc, source.id, config
+                                        );
+                                        source.available = Math.max(
+                                            Math.min(source.available,
+                                                personnel.total - source.reserve),
+                                            0
+                                        );
+                                        pools.set(source.id, personnel.ids);
                                     }
-                                );
 
-                                if (response.status >= 400) {
-                                    throw new Error(
-                                        `Übernahme HTTP ${response.status}`
+                                    const pool = pools.get(source.id);
+                                    const count = Math.min(
+                                        needed - chosen.length,
+                                        source.available,
+                                        pool.length
                                     );
-                                }
 
-                                moved += chosen.length;
-                            } catch (error) {
-                                for (const { source, pool, ids }
-                                    of reservations.reverse()) {
+                                    if (count <= 0) {
+                                        continue;
+                                    }
+
+                                    const ids = pool.splice(0, count);
+                                    chosen.push(...ids);
+                                    source.available -= ids.length;
+                                    reservations.push({ source, pool, ids });
+                                } catch (error) {
+                                    log(`FEHLER Personalverschiebung · Quelle ` +
+                                        `${buildingLabel(source.id)}: ${error.message}`);
+                                    source.available = 0;
+                                }
+                            }
+
+                            if (cancelled) {
+                                for (const { source, pool, ids } of reservations) {
                                     pool.unshift(...ids);
                                     source.available += ids.length;
                                 }
-                                throw error;
+                                break;
                             }
-                        }
 
-                        log(`${target.caption}: ${current} + ${chosen.length}` +
-                            ` / ${config.target}`);
+                            if (chosen.length) {
+                                try {
+                                    await adoptPersonnel(target.id, chosen);
+                                    moved += chosen.length;
+                                } catch (error) {
+                                    for (const { source, pool, ids }
+                                        of reservations.reverse()) {
+                                        pool.unshift(...ids);
+                                        source.available += ids.length;
+                                    }
+                                    throw error;
+                                }
+                            }
+
+                            log(`${target.caption}: ${current} + ${chosen.length}` +
+                                ` / ${config.target}`);
+                        }
                     } catch (error) {
                         errors++;
                         failed = true;
@@ -8268,7 +8482,7 @@ const KNOWN_VEHICLES = new Map([
                 toolsDeleteEvery, vehicleDeleteType, vehicleKeep,
                 vehicleEveryStation, vehicleStatusType, vehicleStatusTarget,
                 vehicleStatusKeep, trailerType, towType, recruitType,
-                recruitMode, recruitEducation, recruitTarget,
+                recruitMode, recruitEducation, recruitTarget, ...Object.values(recruitGoalControls),
                 recruitPoliceReserve, recruitBepoReserve,
                 recruitSourceScope, recruitExcludeSources, shareCenter,
                 shareMode, shareHospitals, shareCells,
@@ -9472,6 +9686,7 @@ const KNOWN_VEHICLES = new Map([
         function syncRecruitType() {
             const supported = ['6','11'].includes(buildingType.value);
             actionBoxes.get('recruit').closest('label').hidden = !supported;
+            actionBoxes.get('trailer').closest('label').hidden = !trailersFor(buildingType.value).length;
             if (supported && recruitType.value !== buildingType.value) {
                 recruitType.value = buildingType.value;
                 recruitType.onchange();
@@ -9558,7 +9773,7 @@ const KNOWN_VEHICLES = new Map([
             toolsName, toolsMoveName, toolsTargetCenter, toolsStart, toolsDigits,
             toolsDeleteStart, toolsDeleteEvery, vehicleDeleteType, vehicleKeep,
             vehicleEveryStation, vehicleStatusType, vehicleStatusTarget, vehicleStatusKeep,
-            trailerType, towType, recruitMode, recruitEducation, recruitTarget,
+            trailerType, towType, recruitMode, recruitEducation, recruitTarget, ...recruitGoalControls,
             recruitPoliceReserve, recruitBepoReserve, recruitSourceScope, recruitExcludeSources
         };
         const perTypeDefaults = {
@@ -9608,17 +9823,23 @@ const KNOWN_VEHICLES = new Map([
             const key = buildingType.value;
             const cfg = centralSettings[key];
             refitRefreshTypes();
+            refreshTrailerTypes(cfg?.tools?.trailerType, cfg?.tools?.towType);
             for (const [name,node] of Object.entries(perTypeControls)) {
+                if (node === trailerType || node === towType) continue;
                 const value = String(cfg?.tools?.[name] ?? (name==='recruitTarget' ? (key==='11'?'110':'36') : perTypeDefaults[name] ?? ''));
                 if (node.tagName !== 'SELECT' || [...node.options].some(x=>x.value===value)) node.value = value;
                 else if (node.options.length) node.selectedIndex = 0;
             }
             if (key==='6') recruitMode.value='untrained';
-            recruitEducation.disabled = recruitMode.value !== 'trained';
+            syncRecruitFields();
             sourceCenterIds.clear();
             for (const id of cfg?.sourceCenters ?? []) sourceCenterIds.add(Number(id));
             drawSourceCenters();
-            for (const [id,box] of actionBoxes) box.checked = (cfg?.modules ?? []).includes(id) && (id!=='recruit'||['6','11'].includes(key));
+            for (const [id,box] of actionBoxes) {
+                box.checked = (cfg?.modules ?? []).includes(id) &&
+                    (id !== 'recruit' || ['6','11'].includes(key)) &&
+                    (id !== 'trailer' || trailersFor(key).length > 0);
+            }
         }
         resetSettings.onclick = () => {
             if (busy || orchestrating || !buildingType.value) return;
@@ -9722,18 +9943,7 @@ const KNOWN_VEHICLES = new Map([
                     new Option(name, String(id))
                 )
             );
-            trailerType.replaceChildren(
-                new Option('Anhänger-Typ wählen', ''),
-                ...vehicleTypes.map(([id, name]) =>
-                    new Option(name, String(id))
-                )
-            );
-            towType.replaceChildren(
-                new Option('Zugfahrzeug-Typ wählen', ''),
-                ...vehicleTypes.map(([id, name]) =>
-                    new Option(name, String(id))
-                )
-            );
+            refreshTrailerTypes();
 
             const buildingNames = new Map(
                 typeData.map(item => [
@@ -9937,7 +10147,7 @@ const KNOWN_VEHICLES = new Map([
                 });
             }
 
-            recruitEducation.disabled = recruitMode.value !== 'trained';
+            syncRecruitFields();
             updateQueuedModules();
             drawCenters();
             syncRecruitType();
